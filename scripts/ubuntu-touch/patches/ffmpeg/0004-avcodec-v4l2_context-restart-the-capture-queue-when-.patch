@@ -1,7 +1,7 @@
 From c9597127f9b3e80166dacb89296b481df4c00882 Mon Sep 17 00:00:00 2001
 From: wiliwili Ubuntu Touch <noreply@localhost>
 Date: Sat, 5 Dec 2026 13:57:48 -0500
-Subject: [PATCH 4/6] avcodec/v4l2_context: restart the capture queue when the
+Subject: [PATCH 4/7] avcodec/v4l2_context: restart the capture queue when the
  driver refuses DEC_CMD_START
 
 After a source change event that keeps the resolution, the decoder sent

@@ -1,7 +1,7 @@
 From df177420108041970a9e170f5a780ce8df153c9b Mon Sep 17 00:00:00 2001
 From: wiliwili Ubuntu Touch <noreply@localhost>
 Date: Sat, 5 Dec 2026 13:49:10 -0500
-Subject: [PATCH 3/6] avcodec/v4l2: choose a capture format FFmpeg can read
+Subject: [PATCH 3/7] avcodec/v4l2: choose a capture format FFmpeg can read
 
 Qualcomm's msm_vidc lists its compressed UBWC layout (Q08C) first among
 the decoder's capture formats, and makes it the default. FFmpeg ended up

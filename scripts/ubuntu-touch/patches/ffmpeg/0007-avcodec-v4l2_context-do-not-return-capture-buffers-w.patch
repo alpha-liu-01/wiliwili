@@ -1,0 +1,113 @@
+From b57192863ed3b600d8e5c0007c9aa390219c6d60 Mon Sep 17 00:00:00 2001
+From: wiliwili Ubuntu Touch <noreply@localhost>
+Date: Sat, 5 Dec 2026 15:55:34 -0500
+Subject: [PATCH 7/7] avcodec/v4l2_context: do not return capture buffers
+ without a picture
+
+Qualcomm's msm_vidc returns an empty capture buffer (bytesused 0, the
+timestamp of its packet copied) for every AV1 frame that is decoded but
+not shown (e.g. the alternate reference frames SVT-AV1 and other encoders
+use): about one per two frames with such streams. The decoder turned each
+into an AVFrame, a frame with stale content and a timestamp repeating the
+next real frame's ("Invalid video timestamp" in mpv, uneven playback).
+
+Such buffers go back to the driver, and the decoder takes more input
+instead of waiting for the next picture (waiting kept one packet in
+flight and cut the decoding rate to a third). Once the user has sent the
+end of the stream (avctx->internal->draining, set before the decoder
+starts its own drain) it waits: an EAGAIN then reads as the end.
+During a drain, an empty buffer used to end it; once the driver has
+returned empty buffers for frames it does not show, only the one flagged
+V4L2_BUF_FLAG_LAST does (otherwise the last frames of AV1 streams were
+lost, and the decoder, its drain unfinished, refused to resume after it).
+Drivers that end a drain with a plain empty buffer are unaffected.
+---
+ libavcodec/v4l2_context.c | 41 +++++++++++++++++++++++++++++++--------
+ libavcodec/v4l2_context.h |  6 ++++++
+ 2 files changed, 39 insertions(+), 8 deletions(-)
+
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 7d6a224..4ebcdbb 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -32,6 +32,7 @@
+ #include "libavutil/time.h"
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
++#include "internal.h"
+ #include "v4l2_buffers.h"
+ #include "v4l2_fmt.h"
+ #include "v4l2_m2m.h"
+@@ -410,7 +411,13 @@ dequeue:
+         if (ctx_to_m2mctx(ctx)->draining && !V4L2_TYPE_IS_OUTPUT(ctx->type)) {
+             int bytesused = V4L2_TYPE_IS_MULTIPLANAR(buf.type) ?
+                             buf.m.planes[0].bytesused : buf.bytesused;
+-            if (bytesused == 0) {
++            /* an empty buffer ends the drain, unless the driver also returns empty buffers for
++             * frames it does not show and this one is not flagged as the last */
++            if (bytesused == 0
++#ifdef V4L2_BUF_FLAG_LAST
++                && (!ctx->empty_frames || (buf.flags & V4L2_BUF_FLAG_LAST))
++#endif
++                ) {
+                 ctx->done = 1;
+                 return NULL;
+             }
+@@ -658,15 +665,33 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+      *  1. decoded frame available
+      *  2. an input buffer is ready to be dequeued
+      */
+-    avbuf = v4l2_dequeue_v4l2buf(ctx, timeout);
+-    if (!avbuf) {
+-        if (ctx->done)
+-            return AVERROR_EOF;
++    for (;;) {
++        avbuf = v4l2_dequeue_v4l2buf(ctx, timeout);
++        if (!avbuf) {
++            if (ctx->done)
++                return AVERROR_EOF;
+ 
+-        return AVERROR(EAGAIN);
+-    }
++            return AVERROR(EAGAIN);
++        }
++
++        /* A buffer without a picture is not a frame: Qualcomm's msm_vidc returns one, with the
++         * timestamp of its packet, for each AV1 frame that is decoded but not shown. It goes
++         * back to the driver; rather than wait for the next picture, take more input (unless
++         * draining, when there is no more). */
++        if (!ctx->done && !(V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ?
++                            avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused)) {
++            if (ff_v4l2_buffer_enqueue(avbuf) < 0)
++                av_log(logger(ctx), AV_LOG_WARNING, "%s: empty buffer not queued again\n", ctx->name);
++            if (!ctx_to_m2mctx(ctx)->draining)
++                ctx->empty_frames = 1;
++            if (timeout && !ctx_to_m2mctx(ctx)->draining &&
++                !(ctx_to_m2mctx(ctx)->avctx && ctx_to_m2mctx(ctx)->avctx->internal->draining))
++                return AVERROR(EAGAIN);
++            continue;
++        }
+ 
+-    return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
++        return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
++    }
+ }
+ 
+ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
+diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+index 7ba029d..3b6c8e1 100644
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -72,6 +72,12 @@ typedef struct V4L2Context {
+      */
+     enum v4l2_memory memory;
+ 
++    /**
++     * The driver returns empty buffers for frames it does not show (outside a drain), so only the
++     * one flagged V4L2_BUF_FLAG_LAST ends a drain.
++     */
++    int empty_frames;
++
+     /**
+      * Width and height of the frames it produces (in case of a capture context, e.g. when decoding)
+      * or accepts (in case of an output context, e.g. when encoding).

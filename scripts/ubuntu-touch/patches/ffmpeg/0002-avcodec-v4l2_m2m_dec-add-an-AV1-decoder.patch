@@ -1,7 +1,7 @@
 From 0d2f3ca5ac1714b064a91efd4abb20cb02f99de2 Mon Sep 17 00:00:00 2001
 From: wiliwili Ubuntu Touch <noreply@localhost>
 Date: Sat, 5 Dec 2026 13:33:30 -0500
-Subject: [PATCH 2/6] avcodec/v4l2_m2m_dec: add an AV1 decoder
+Subject: [PATCH 2/7] avcodec/v4l2_m2m_dec: add an AV1 decoder
 
 Stateful V4L2 AV1 decoders exist: Qualcomm's msm_vidc (Android vendor
 kernels, e.g. Snapdragon 8 Elite) takes AV1 under the fourcc 'AV10',

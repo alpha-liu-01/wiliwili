@@ -1,7 +1,7 @@
 From 952617304bfba4c027154e52ac7511c41cf68e71 Mon Sep 17 00:00:00 2001
 From: wiliwili Ubuntu Touch <noreply@localhost>
 Date: Sat, 5 Dec 2026 14:05:45 -0500
-Subject: [PATCH 5/6] avcodec/v4l2_m2m_dec: support flushing, and stop waiting
+Subject: [PATCH 5/7] avcodec/v4l2_m2m_dec: support flushing, and stop waiting
  after the last frame
 
 The decoders had no flush callback, so a seek left the driver holding

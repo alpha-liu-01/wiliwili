@@ -216,9 +216,18 @@ the whole test process, its Python loop included), 5 s each:
 | 1080p60 AV1 | 52 % | 25 % |
 | 4K30 H.265 | 50 % | 13 % |
 
-Still open: AV1 frames come out with duplicate timestamps (about 80 drops in 5 s with either path, and
-mpv's "Invalid video timestamp"); 10-bit (HDR) streams: the decoder's capture formats for them are not
-handled, so mpv falls back to software.
+**AV1's repeated timestamps (fixed 2026-12-05, FFmpeg patch 7).** msm_vidc returns an empty capture
+buffer (0 bytes, `PFRAME`, the packet's timestamp) for every AV1 frame it decodes but does not show
+(SVT-AV1 and other encoders use such hidden reference frames: 299 for a 600-frame clip). FFmpeg turned
+each into a frame: stale pictures with repeated timestamps (mpv's "Invalid video timestamp", about 80
+drops in 5 s). They now go straight back to the driver, and the decoder takes more input instead of
+waiting (waiting cut AV1 decoding from 725 to 217 fps). In a drain, an empty buffer no longer ends it
+unless flagged `LAST` (once the driver is known to send empty buffers for hidden frames): otherwise
+the last frames were lost and replaying after the end failed. Found with the prototype decoder, whose
+timestamps came back complete and in order: the driver was right, FFmpeg was not.
+
+Still open: 10-bit (HDR) streams: the decoder's capture formats for them are not handled, so mpv falls
+back to software.
 
 ## Phase 4: phone fit
 
