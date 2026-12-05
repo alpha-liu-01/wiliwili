@@ -1,0 +1,15 @@
+{
+    "name": "wiliwili.alphaliu01",
+    "title": "wiliwili",
+    "version": "@VERSION@",
+    "description": "@DESCRIPTION@",
+    "framework": "ubuntu-touch-24.04-2.x",
+    "architecture": "arm64",
+    "maintainer": "@MAINTAINER@",
+    "hooks": {
+        "wiliwili": {
+            "apparmor": "wiliwili.apparmor",
+            "desktop": "wiliwili.desktop"
+        }
+    }
+}

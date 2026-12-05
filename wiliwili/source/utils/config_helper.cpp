@@ -1163,6 +1163,15 @@ std::string ProgramConfig::getConfigDir() {
     char* config_home  = getenv("XDG_CONFIG_HOME");
     if (config_home) config = std::string(config_home);
     if (config.empty()) config = std::string(getenv("HOME")) + "/.config";
+    // Ubuntu Touch: a click package (APP_ID "<package>_<app>_<version>") keeps its settings under its
+    // package name
+    char* app_id = getenv("APP_ID");
+    if (app_id) {
+        std::string id = app_id;
+        size_t end     = id.find('_');
+        if (end != std::string::npos && end > 0 && id.find('/') == std::string::npos)
+            return config + "/" + id.substr(0, end);
+    }
     return config + "/wiliwili";
 #endif
 #ifdef _WIN32

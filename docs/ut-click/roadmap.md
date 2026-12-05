@@ -22,7 +22,7 @@ only the permissions its manifest asks for.
 | 2 | Video on libhybris | software-decoded video plays smoothly; frame pacing measured |
 | 3 | Hardware decoding | H.264/H.265 decode on the phone's `msm_vidc` decoder through mpv; measured |
 | 4 | Phone fit | orientation, on-screen keyboard, suspend, screen blanking, config paths |
-| 5 | The click | installable click, confined if at all possible, licences in order |
+| 5 | The click | installable click (unconfined: the controller and the decoder), licences in order |
 | 6 | Upstream | the changes merged upstream in small PRs; name and icon cleared with the author |
 | 7 | Release | listed in the OpenStore, updated with upstream releases |
 
@@ -278,14 +278,38 @@ back to software.
 
 ## Phase 5: the click
 
-- `manifest.json`, AppArmor profile, `.desktop` file, icon (pending the author's OK, phase 6).
-- Confinement: policy groups for `networking`, `audio`, `video` and maybe `content_exchange`, plus the
-  video devices for hardware decoding. Only go unconfined if the controller or `/dev/video*` make it
-  unavoidable, and then write down why for the OpenStore review.
-- Size: 66 MB with 39 bundled libraries. Shrink it with an mpv (and maybe FFmpeg) built with fewer
-  features, which drops libavfilter's chain (pocketsphinx, fftw, BLAS, LAPACK…).
-- Licences: GPL-3.0 for wiliwili, plus each bundled library's licence and a source link.
-- Test installing, upgrading and removing; check that settings survive an upgrade.
+Status (2026-12-05): the click builds and installs; to test by the maintainer.
+
+- **Package**: `wiliwili.alphaliu01` (decided by the maintainer: the developer part without dashes, as
+  their other apps). Version: wiliwili's last tag plus the commits since (`1.6.0.N`).
+- **Unconfined** (decided 2026-12-05). Confined apps cannot use a controller at all: the AppArmor
+  template (`ubuntu-sdk`, policy 2404.2) has `audit deny /dev/input/** rw` and denies `/run/udev/data`.
+  Hardware decoding would also need `/dev/video*` read-write (only the `camera` policy group has it;
+  `video` is read-only) and `/dev/dma_heap/system` (no group: an extra `read_path`, reviewed by hand).
+  So: `template: unconfined`, with the `audio`, `keep-display-on` and `networking` groups, as UTDeck.
+  The OpenStore reviews unconfined apps by hand; the reasons are the controller and the decoder.
+- **Files** (`scripts/ubuntu-touch/click/`): `manifest.json.in` (framework `ubuntu-touch-24.04-2.x`,
+  arm64), `wiliwili.apparmor`, `wiliwili.desktop` (landscape, `Exec=run.sh`, which starts wiliwili
+  from its folder), the icon from `resources/icon/icon.png`.
+- **Settings folder**: under Lomiri, `APP_ID` is `<package>_<app>_<version>`; wiliwili then keeps its
+  settings in `~/.config/<package>/` (`~/.config/wiliwili.alphaliu01/`), as Ubuntu Touch apps do.
+  Other runs keep `~/.config/wiliwili/`. A new install starts logged out.
+- **Licences**: `LICENSE` (wiliwili, GPL-3.0) and `licenses/`: FFmpeg (built LGPL-3.0,
+  `--enable-version3`), mpv, libplacebo, borealis and its libraries, the other submodules, and a
+  `README.md` listing what is bundled, built in or taken from the phone, with source links and our
+  patches. To look at with upstream: mongoose is GPL-2.0 (or commercial), wiliwili GPL-3.0.
+- **Description** names the source and commit, and says that, like upstream, wiliwili reports
+  anonymous usage statistics (Google Analytics).
+- **Size**: 18 MB click, 32 MB installed.
+- **Scripts**: `build_click.sh` (release build, then `click build` with UBports' click tool in the
+  image) and `install_click.sh` (over adb, through Lomiri's click service, `com.lomiri.click.Install`,
+  as the OpenStore app does).
+- Checked on the phone (2026-12-05): installs, starts from Lomiri, AppArmor label
+  `wiliwili.alphaliu01_wiliwili_1.6.0.5 (unconfined)`, runs from `/opt/click.ubuntu.com/...`, settings
+  in `~/.config/wiliwili.alphaliu01/`.
+- To do: the maintainer's test of the installed click (login, playback, keyboard, controller, screen
+  on); upgrading over an installed version keeps the settings; removing it; the OpenStore listing text
+  and screenshots (phase 7).
 
 ## Phase 6: upstream (alongside everything else)
 

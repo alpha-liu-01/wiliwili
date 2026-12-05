@@ -34,6 +34,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       crossbuild-essential-arm64 libwayland-bin wayland-protocols \
  && rm -rf /var/lib/apt/lists/*
 
+# UBports' click tool, to package the click (build_click.sh).
+RUN apt-get update && apt-get install -y --no-install-recommends click \
+ && rm -rf /var/lib/apt/lists/*
+
 # Target libraries (arm64).
 # - SDL2, the window backend: the phone's own (Ubuntu's libsdl2, also on the phone), so nothing to bundle.
 # - mpv, FFmpeg and libplacebo are our own builds (build_media.sh), not Ubuntu's. What they link from

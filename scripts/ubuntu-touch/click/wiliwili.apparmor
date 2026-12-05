@@ -1,0 +1,9 @@
+{
+    "template": "unconfined",
+    "policy_groups": [
+        "audio",
+        "keep-display-on",
+        "networking"
+    ],
+    "policy_version": 2404.2
+}

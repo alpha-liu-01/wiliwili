@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=wiliwili
+Comment=Bilibili client
+Exec=run.sh
+Icon=wiliwili.png
+Terminal=false
+X-Lomiri-Touch=true
+X-Lomiri-Supported-Orientations=landscape
