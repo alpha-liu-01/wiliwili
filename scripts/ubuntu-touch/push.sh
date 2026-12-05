@@ -31,6 +31,7 @@ Path=$DIR
 Icon=$DIR/resources/icon/icon.png
 Terminal=false
 X-Lomiri-Touch=true
+X-Lomiri-Supported-Orientations=landscape
 EOF
 # The launcher goes first: the phone sometimes drops off USB right after a large push.
 adb shell "mkdir -p $DEST && rm -rf $DIR"

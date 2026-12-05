@@ -241,25 +241,40 @@ back to software.
   `zxdg_shell_v6`, `wl_shell`), `qt_windowmanager`, `android_wlegl`, and the core ones. No text-input,
   idle-inhibit or decoration protocols: the on-screen keyboard and screen blanking below need another
   way than SDL's Wayland code.
-- **Orientation and scale**: landscape only (decided 2026-12-05). Ask Lomiri for landscape and
-  fullscreen (borealis' SDL backend already does both on Android: `SDL_HINT_ORIENTATIONS`,
-  fullscreen); check borealis' scaling at the phone's DPI.
-- **Text input** (search, comments): Lomiri's on-screen keyboard through Wayland's text-input protocol.
-  borealis' SDL IME already calls `SDL_StartTextInput`, which SDL 2.30 maps to `text-input-v3` on
-  Wayland. Checked 2026-12-05: Mir offers no text-input protocol at all, so SDL cannot reach Lomiri's
-  keyboard this way; the way Lomiri's own apps reach it (maliit, `QT_IM_MODULE=maliit`) is to look at.
-  Logging in by QR code needs no keyboard.
-- **Lifecycle**: Lomiri suspends apps in the background, so audio-only playback stops. Decide whether
-  that is acceptable, or whether to ask for a lifecycle exception.
-- **Screen blanking** during playback: borealis calls `SDL_DisableScreenSaver` while video plays; SDL
-  uses Wayland's `idle-inhibit` protocol (Mir offers none, checked 2026-12-05) or the D-Bus screensaver
-  interface. Check whether Lomiri honours the D-Bus one; if not, ask Ubuntu Touch's display service
-  (repowerd) directly.
+- **Landscape: done (2026-12-05).** `X-Lomiri-Supported-Orientations=landscape` in the `.desktop` file
+  (Lomiri's own landscape apps declare it the same way); the test launcher (`push.sh`) has it, the click
+  will. wiliwili stays landscape with the phone upright.
+- **Missing characters: done (2026-12-05).** borealis' desktop font loader had system fallback fonts
+  for Windows, macOS and Android, none for Linux; titles' styled letters, Hangul and rarer Han showed
+  as boxes. borealis patch 0002 adds the usual distribution paths: Noto CJK, Droid Sans Fallback,
+  WenQuanYi for CJK, Symbola and DejaVu Sans for symbols (the phone has Droid Sans Fallback,
+  WenQuanYi and Symbola).
+- **On-screen keyboard: done (2026-12-05).** Mir offers no text-input protocol, so SDL cannot reach
+  Lomiri's keyboard. borealis patch 0003 (`sdl_maliit.cpp`) talks to maliit, Lomiri's keyboard
+  service, over its own D-Bus protocol, as Qt apps do: the server's address from the session bus
+  (`org.maliit.server`, `org.maliit.Server.Address.address`), a peer-to-peer connection, an input
+  context object for the keyboard's calls (`commitString`, `updatePreedit`, `keyEvent`, ...), and
+  `activateContext` / `updateWidgetInformation` / `showInputMethod` when wiliwili's text dialog opens.
+  The keyboard's input becomes SDL text and key events, so the dialog is unchanged. The keyboard shows
+  only for the focused app's window: a test client without a window saw it open and close at once.
+  Checked by the maintainer: the keyboard shows in wiliwili's search, typing works.
+- **Background playback (decided 2026-12-05)**: Lomiri suspends apps that are not in front. No
+  lifecycle exception in the click: users who want audio to go on rely on UT Tweak Tool's "prevent app
+  suspension", which keeps the click confinable.
+- **Screen blanking**: wiliwili asks to keep the screen on while a video plays; SDL passes it to
+  `org.freedesktop.ScreenSaver.Inhibit` (Mir has no idle-inhibit protocol), but Lomiri's
+  `org.freedesktop.ScreenSaver` has no `Inhibit` method ("UnknownMethod"; it has `GetActive`, `Lock`,
+  `SimulateUserActivity` ...), so the request was lost and the phone slept after its timeout during
+  playback (the maintainer, 2026-12-05). Ubuntu Touch's own way is repowerd's
+  `com.canonical.Unity.Screen.keepDisplayOn` / `removeDisplayOnRequest` (system bus; the request ends
+  with the connection). borealis patch 0003 also calls those (`disableScreenDimming`). To check on the
+  phone; for a confined click, the AppArmor policy must allow it.
 - **Paths**: config and cache under the click's own folders (`~/.config/<app id>/`,
   `~/.cache/<app id>/`), resources found from the click's install folder, not the current directory
-  (`CUSTOM_RESOURCES_DIR`, or the `-DINSTALL=ON` layout).
-- **Controller**: SDL reads `/dev/input/event*` (with udev for hotplug), which confinement blocks. Check what a confined
-  app can still see; if nothing, the controller only works unconfined, or touch-only when confined.
+  (`CUSTOM_RESOURCES_DIR`, or the `-DINSTALL=ON` layout). With the click (phase 5).
+- **Controller**: SDL reads `/dev/input/event*` (with udev for hotplug), which confinement blocks.
+  Check what a confined app can still see; if nothing, the controller only works unconfined, or
+  touch-only when confined.
 
 ## Phase 5: the click
 
