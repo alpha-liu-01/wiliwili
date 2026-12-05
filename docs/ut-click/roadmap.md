@@ -17,12 +17,12 @@ only the permissions its manifest asks for.
 
 | # | Phase | Done when |
 | --- | --- | --- |
-| 0 | Build from this fork | the stage 7.2 binary builds from this repository, not UTDeck's |
+| 0 | Build from this fork | the stage 7.2 binary builds from this repository, not UTDeck's (done) |
 | 1 | Draw with libhybris | the UI draws on the Ace 5 with the phone's own driver, started from Lomiri (done) |
-| 2 | Video on libhybris | software-decoded video plays smoothly; frame pacing measured |
-| 3 | Hardware decoding | H.264/H.265 decode on the phone's `msm_vidc` decoder through mpv; measured |
-| 4 | Phone fit | orientation, on-screen keyboard, suspend, screen blanking, config paths |
-| 5 | The click | installable click (unconfined: the controller and the decoder), licences in order |
+| 2 | Video on libhybris | software-decoded video plays smoothly; frame pacing measured (done: 120 fps UI with vsync, no drops at 1080p; audio details left) |
+| 3 | Hardware decoding | H.264/H.265 decode on the phone's `msm_vidc` decoder through mpv; measured (done: H.264, H.265, AV1, zero copy; a power measurement left) |
+| 4 | Phone fit | orientation, on-screen keyboard, suspend, screen blanking, config paths (done) |
+| 5 | The click | installable click (unconfined: the controller and the decoder), licences in order (done) |
 | 6 | Upstream | the changes merged upstream in small PRs; name and icon cleared with the author |
 | 7 | Release | listed in the OpenStore, updated with upstream releases |
 
@@ -278,7 +278,8 @@ back to software.
 
 ## Phase 5: the click
 
-Status (2026-12-05): the click builds and installs; to test by the maintainer.
+**Done (2026-12-05).** The click builds, installs, upgrades and is removed cleanly; the maintainer
+checked it in use (login, playback in all three codecs, keyboard, screen on, controller).
 
 - **Package**: `wiliwili.alphaliu01` (decided by the maintainer: the developer part without dashes, as
   their other apps). Version: wiliwili's last tag plus the commits since (`1.6.0.N`).
@@ -307,9 +308,14 @@ Status (2026-12-05): the click builds and installs; to test by the maintainer.
 - Checked on the phone (2026-12-05): installs, starts from Lomiri, AppArmor label
   `wiliwili.alphaliu01_wiliwili_1.6.0.5 (unconfined)`, runs from `/opt/click.ubuntu.com/...`, settings
   in `~/.config/wiliwili.alphaliu01/`.
-- To do: the maintainer's test of the installed click (login, playback, keyboard, controller, screen
-  on); upgrading over an installed version keeps the settings; removing it; the OpenStore listing text
-  and screenshots (phase 7).
+- **Lifecycle**, checked over adb through Lomiri's click service (`com.lomiri.click.Install` /
+  `Remove`), as the OpenStore app does:
+  - upgrade 1.6.0.5 → 1.6.0.7: the old version removed, `current` and the `.desktop` and AppArmor
+    entries moved to the new one, the settings untouched (same checksum, still logged in), the app
+    starts unconfined from the new folder;
+  - removal: the program, its `.desktop` entry and AppArmor profile gone; the settings folder stays,
+    as Ubuntu Touch keeps app data; reinstalling picks it up again.
+- To do in phase 7: the OpenStore listing text and screenshots.
 
 ## Phase 6: upstream (alongside everything else)
 
