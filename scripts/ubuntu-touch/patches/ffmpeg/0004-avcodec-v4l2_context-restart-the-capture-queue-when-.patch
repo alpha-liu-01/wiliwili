@@ -1,0 +1,42 @@
+From c9597127f9b3e80166dacb89296b481df4c00882 Mon Sep 17 00:00:00 2001
+From: wiliwili Ubuntu Touch <noreply@localhost>
+Date: Sat, 5 Dec 2026 13:57:48 -0500
+Subject: [PATCH 4/6] avcodec/v4l2_context: restart the capture queue when the
+ driver refuses DEC_CMD_START
+
+After a source change event that keeps the resolution, the decoder sent
+V4L2_DEC_CMD_START and carried on, ignoring the result. Qualcomm's
+msm_vidc refuses it (EINVAL): it ends the capture queue with an empty
+LAST buffer and waits for the client to restart the queue, as after a
+resolution change. FFmpeg then waited in poll() for frames that never
+came.
+
+If V4L2_DEC_CMD_START fails, go through the same reinit as for a new
+resolution (capture STREAMOFF, buffers released, the format queried and
+set again; the decoder then sets the capture queue up and starts it).
+Drivers that accept the command are unaffected.
+---
+ libavcodec/v4l2_context.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 4f735ae..1d8ebdb 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -206,9 +206,14 @@ static int v4l2_handle_event(V4L2Context *ctx)
+         s->capture.height = v4l2_get_height(&cap_fmt);
+         s->capture.width = v4l2_get_width(&cap_fmt);
+         s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+-    } else {
+-        v4l2_start_decode(ctx);
++    } else if (!v4l2_start_decode(ctx)) {
+         return 0;
++    } else {
++        /* Some drivers (Qualcomm's msm_vidc) do not resume with V4L2_DEC_CMD_START after a source
++         * change: they end the capture queue with a LAST buffer and wait for it to be restarted, as
++         * after a resolution change. Restart it the same way. */
++        av_log(logger(ctx), AV_LOG_VERBOSE, "%s: V4L2_DEC_CMD_START refused after a source change, "
++               "restarting the capture queue\n", ctx->name);
+     }
+ 
+     s->reinit = 1;

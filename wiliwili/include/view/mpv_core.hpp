@@ -364,7 +364,9 @@ public:
     inline static bool HARDWARE_DEC = false;
 
     // 硬解方式
-#if defined(__SWITCH__) || defined(BOREALIS_USE_GXM)
+#if defined(MPV_HWDEC_DEFAULT)
+    inline static std::string PLAYER_HWDEC_METHOD = MPV_HWDEC_DEFAULT;
+#elif defined(__SWITCH__) || defined(BOREALIS_USE_GXM)
     inline static std::string PLAYER_HWDEC_METHOD = "auto";
 #elif defined(__PSV__)
     inline static std::string PLAYER_HWDEC_METHOD = "vita-copy";

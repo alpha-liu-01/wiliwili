@@ -25,29 +25,35 @@ RUN echo 'deb [arch=amd64,arm64] http://repo.ubports.com/ 24.04-2.x main' > /etc
  && printf '%s\n' 'Package: *' 'Pin: release o=UBports,a=24.04-2.x' 'Pin-Priority: 2000' \
       > /etc/apt/preferences.d/ubports.pref
 
-# Host tools: the cross compilers, CMake and Ninja, git (the build reads its version from git),
+# Host tools: the cross compilers, CMake, Meson and Ninja, git (the builds read versions from git),
 # patchelf (RUNPATH of the program and bundled libraries), wayland-scanner (GLFW's Wayland protocols,
-# for the GLFW comparison build only).
+# for the GLFW comparison build only), Python (libplacebo generates its OpenGL loader with it), the
+# host C compiler (FFmpeg builds a few tools for the build machine).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git cmake ninja-build pkgconf file patchelf python3 \
+      ca-certificates git cmake meson ninja-build pkgconf file patchelf python3 make gcc libc6-dev \
       crossbuild-essential-arm64 libwayland-bin wayland-protocols \
  && rm -rf /var/lib/apt/lists/*
 
 # Target libraries (arm64).
 # - SDL2, the window backend: the phone's own (Ubuntu's libsdl2, also on the phone), so nothing to bundle.
-# - mpv: Ubuntu's libmpv2, bundled by build.sh (the phone has no mpv).
-# - libsdl2-dev and libmpv-dev: only their files are unpacked (headers, pkg-config and CMake files, the
-#   link), not installed: installing them pulls the development packages of GLib (and for mpv Vulkan),
-#   which want an arm64 Python that cannot sit beside the host's.
+# - mpv, FFmpeg and libplacebo are our own builds (build_media.sh), not Ubuntu's. What they link from
+#   the phone: OpenSSL, zlib, dav1d (AV1 in software), libass, PulseAudio, libdrm (FFmpeg's DRM frames).
+# - libsdl2-dev, libass-dev and libpulse-dev: only their files are unpacked (headers, the link), not
+#   installed: installing them pulls the development packages of GLib, which want an arm64 Python that
+#   cannot sit beside the host's. libass and libpulse get small pkg-config files of their own (pkgconfig/,
+#   in /opt/ut-pc); SDL2's own files work as they are.
 # - The GLFW comparison build (build.sh ... glfw) also needs Wayland, X11 (wiliwili's video code includes
 #   both GLFW native headers), libdecor and D-Bus.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      libsdl2-2.0-0:arm64 libmpv2:arm64 \
-      libcurl4-openssl-dev:arm64 libwebp-dev:arm64 libssl-dev:arm64 zlib1g-dev:arm64 \
+      libsdl2-2.0-0:arm64 libass9:arm64 libpulse0:arm64 \
+      libcurl4-openssl-dev:arm64 libwebp-dev:arm64 libssl-dev:arm64 zlib1g-dev:arm64 libdav1d-dev:arm64 \
+      libdrm-dev:arm64 \
       libegl-dev:arm64 libgles-dev:arm64 \
       libdbus-1-dev:arm64 libwayland-dev:arm64 libxkbcommon-dev:arm64 libdecor-0-dev:arm64 \
       libx11-dev:arm64 libxrandr-dev:arm64 libxinerama-dev:arm64 libxcursor-dev:arm64 libxi-dev:arm64 \
       libxext-dev:arm64 \
- && cd /tmp && apt-get download libmpv-dev:arm64 libsdl2-dev:arm64 \
- && for d in libmpv-dev_*_arm64.deb libsdl2-dev_*_arm64.deb; do dpkg-deb -x "$d" / && rm "$d"; done \
+ && cd /tmp && apt-get download libsdl2-dev:arm64 libass-dev:arm64 libpulse-dev:arm64 \
+ && for d in libsdl2-dev_*_arm64.deb libass-dev_*_arm64.deb libpulse-dev_*_arm64.deb; do \
+      dpkg-deb -x "$d" / && rm "$d"; done \
  && rm -rf /var/lib/apt/lists/*
+COPY pkgconfig/ /opt/ut-pc/

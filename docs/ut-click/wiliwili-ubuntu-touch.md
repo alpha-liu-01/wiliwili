@@ -45,20 +45,22 @@ scripts/ubuntu-touch/phone-libs.sh           # only to refresh the committed pho
   - **GLFW** (UTDeck's build, as wiliwili's flatpak recipe): borealis' GLFW with Wayland and X11 (its
     video code includes both GLFW native headers; on the phone GLFW picks Wayland), `USE_EGL`.
   - Desktop OpenGL (UTDeck's `gl3` variant) is gone: it needs Mesa, and the click draws with libhybris.
-- Against Ubuntu noble's arm64 libraries with UBports 24.04-2.x's (the phone's own archives). mpv comes
-  from Ubuntu's `libmpv2` (0.37; wiliwili checks the API version at run time and uses newer features
-  only when there). Only `libmpv-dev`'s files are unpacked, not installed (it pulls development packages
-  that want an arm64 Python beside the host's).
-- Output: `bin/wiliwili` (stripped in release; its RUNPATH
-  `$ORIGIN/../lib`, set with `patchelf` after the link), `resources/` (wiliwili reads it from the
-  current folder), `lib/` and `run.sh` (starts it from its folder).
-- Bundled (`lib/`, listed in `lib/BUNDLED`): only what the phone lacks, found by following the program's
-  library needs and comparing with `phone-libs.txt`: 39 libraries, 46 MB of 66 MB (mpv, libplacebo,
-  FFmpeg's format, filter, device, scaling and postprocessing parts, and what they pull in: Lua, mujs,
-  libass's helpers, libbluray, libarchive, zimg, rubberband, and FFmpeg's filter dependencies such as
-  pocketsphinx, fftw, BLAS and LAPACK). The phone already has FFmpeg 6.1's codecs, curl, WebP, OpenSSL 3,
-  Wayland, EGL, SDL2 and libass. Nothing that talks to the GPU is bundled. The SDL2 and GLFW builds
-  bundle the same 39.
+- Against Ubuntu noble's arm64 libraries with UBports 24.04-2.x's (the phone's own archives).
+- **mpv, FFmpeg and libplacebo are our own** (since 2026-12-05, `scripts/ubuntu-touch/build_media.sh`,
+  run by `build.sh`, rebuilt only when a version, a patch or the script changes): mpv 0.42 (libmpv only,
+  OpenGL render API, PulseAudio), FFmpeg 9.1 (only what Bilibili playback and DLNA casting use, with the
+  V4L2 hardware decoders and the patches in `patches/ffmpeg/`), libplacebo 7.387 (OpenGL only). Sources
+  checked: FFmpeg's tarball by its SHA-256 (signature checked when pinned), mpv and libplacebo by their
+  release commits. Before, Ubuntu's mpv 0.37 and FFmpeg 6.1 were used (and bundled).
+- Release builds get `-DNDEBUG` (borealis' desktop toolchain drops CMake's, and wiliwili's release
+  defaults, fullscreen for one, depend on it), and `MPV_HWDEC_DEFAULT=v4l2m2m-copy`.
+- Output: `bin/wiliwili` (stripped in release; its RUNPATH `$ORIGIN/../lib`, set with `patchelf` after
+  the link), `resources/` (wiliwili reads it from the current folder), `lib/` and `run.sh` (starts it
+  from its folder).
+- Bundled (`lib/`, listed in `lib/BUNDLED`): our media libraries always, and of the rest only what the
+  phone lacks (compared with `phone-libs.txt`): 8 libraries, 12 MB of 32 MB (libmpv, FFmpeg's six,
+  libplacebo). The phone provides SDL2, libass, dav1d, PulseAudio, OpenSSL 3, curl, WebP, Wayland and
+  EGL. Nothing that talks to the GPU is bundled. (With Ubuntu's mpv: 39 libraries, 46 MB of 66 MB.)
 
 ## Running (checked on the OnePlus Ace 5, 2026-12-01 and 2026-12-05)
 

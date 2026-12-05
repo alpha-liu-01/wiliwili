@@ -1,0 +1,422 @@
+From 387dffe47a1fc52a9b8305dfa817f08fc8197ea9 Mon Sep 17 00:00:00 2001
+From: wiliwili Ubuntu Touch <noreply@localhost>
+Date: Sat, 5 Dec 2026 13:33:09 -0500
+Subject: [PATCH 1/6] avcodec/v4l2: fall back to DMABUF buffers when the driver
+ cannot map its own
+
+Qualcomm's msm_vidc decoder (Android vendor kernels, as used by Ubuntu
+Touch and other Linux-on-phone ports) hands out MMAP buffers through
+VIDIOC_REQBUFS and VIDIOC_QUERYBUF but fails mmap() on them with ENODEV;
+it supports V4L2_MEMORY_DMABUF instead. The m2m wrappers then failed with
+"output buffer[0] initialization (Cannot allocate memory)".
+
+Each V4L2 context now has a memory kind. It starts as MMAP, as before; if
+mapping the first buffer fails with ENODEV and the driver reports DMABUF
+support, the buffers are released and requested again as DMABUF, with one
+dma-buf per plane allocated from /dev/dma_heap/system (the plane size from
+the format) and mapped for the CPU. The kind is kept across
+re-initialisations. CPU access to the dma-bufs is bracketed with
+DMA_BUF_IOCTL_SYNC: writes into output buffers, and reads of capture
+buffers from dequeue until they are queued again.
+
+Drivers that can map their buffers take the same path as before.
+---
+ configure                 |   2 +
+ libavcodec/v4l2_buffers.c | 142 ++++++++++++++++++++++++++++++++++++--
+ libavcodec/v4l2_buffers.h |  17 +++++
+ libavcodec/v4l2_context.c |  48 ++++++++-----
+ libavcodec/v4l2_context.h |   7 ++
+ 5 files changed, 196 insertions(+), 20 deletions(-)
+
+diff --git a/configure b/configure
+index f5e1fbb..e93b8b9 100755
+--- a/configure
++++ b/configure
+@@ -2446,6 +2446,7 @@ HEADERS_LIST="
+     gsm_h
+     io_h
+     linux_dma_buf_h
++    linux_dma_heap_h
+     linux_perf_event_h
+     malloc_h
+     poll_h
+@@ -6958,6 +6959,7 @@ check_headers dxva2api.h
+ check_headers io.h
+ enabled libdrm &&
+     check_headers linux/dma-buf.h
++    check_headers linux/dma-heap.h
+ 
+ check_headers linux/perf_event.h
+ check_headers malloc.h
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index 3b79152..4bda473 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -27,6 +27,11 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include "config.h"
++#if HAVE_LINUX_DMA_HEAP_H
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#endif
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/attributes.h"
+ #include "libavutil/pixdesc.h"
+@@ -234,6 +239,48 @@ static void v4l2_get_interlacing(AVFrame *frame, V4L2Buffer *buf)
+     }
+ }
+ 
++#if !HAVE_LINUX_DMA_HEAP_H
++#define DMA_BUF_SYNC_READ  0
++#define DMA_BUF_SYNC_WRITE 0
++#define DMA_BUF_SYNC_START 0
++#define DMA_BUF_SYNC_END   0
++#endif
++
++/* Cache maintenance around the CPU's access to a dma-buf plane (V4L2_MEMORY_DMABUF only). */
++static void v4l2_dmabuf_sync(V4L2Buffer *avbuf, int plane, uint64_t flags)
++{
++#if HAVE_LINUX_DMA_HEAP_H
++    struct dma_buf_sync sync = { .flags = flags };
++
++    if (avbuf->buf.memory != V4L2_MEMORY_DMABUF || avbuf->plane_info[plane].dmabuf_fd < 0)
++        return;
++    while (ioctl(avbuf->plane_info[plane].dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0 && errno == EINTR)
++        ;
++#endif
++}
++
++#if HAVE_LINUX_DMA_HEAP_H
++/* A dma-buf of the given size from the system DMA heap, as a file descriptor, or a negative AVERROR. */
++static int v4l2_dmabuf_alloc(size_t size)
++{
++    struct dma_heap_allocation_data alloc = {
++        .len = size,
++        .fd_flags = O_RDWR,
++    };
++    int heap, ret;
++
++    heap = open("/dev/dma_heap/system", O_RDONLY);
++    if (heap < 0)
++        return AVERROR(errno);
++    ret = ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &alloc);
++    ret = ret < 0 ? AVERROR(errno) : (int)alloc.fd;
++    close(heap);
++    if (ret >= 0)
++        fcntl(ret, F_SETFD, FD_CLOEXEC);
++    return ret;
++}
++#endif
++
+ static void v4l2_free_buffer(void *opaque, uint8_t *unused)
+ {
+     V4L2Buffer* avbuf = opaque;
+@@ -306,7 +353,9 @@ static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t* data, i
+     length = out->plane_info[plane].length;
+     bytesused = FFMIN(size+offset, length);
+ 
++    v4l2_dmabuf_sync(out, plane, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+     memcpy((uint8_t*)out->plane_info[plane].mm_addr+offset, data, FFMIN(size, length-offset));
++    v4l2_dmabuf_sync(out, plane, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+ 
+     if (V4L2_TYPE_IS_MULTIPLANAR(out->buf.type)) {
+         out->planes[plane].bytesused = bytesused;
+@@ -520,9 +569,11 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
+     V4L2Context *ctx = avbuf->context;
+     int ret, i;
+ 
+-    avbuf->buf.memory = V4L2_MEMORY_MMAP;
++    avbuf->buf.memory = ctx->memory;
+     avbuf->buf.type = ctx->type;
+     avbuf->buf.index = index;
++    for (i = 0; i < VIDEO_MAX_PLANES; i++)
++        avbuf->plane_info[i].dmabuf_fd = -1;
+ 
+     if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+         avbuf->buf.length = VIDEO_MAX_PLANES;
+@@ -549,6 +600,39 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
+             ctx->format.fmt.pix_mp.plane_fmt[i].bytesperline :
+             ctx->format.fmt.pix.bytesperline;
+ 
++        if (ctx->memory == V4L2_MEMORY_DMABUF) {
++#if HAVE_LINUX_DMA_HEAP_H
++            /* our own memory: one dma-buf per plane, as large as the format's plane */
++            size_t size = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++                          ctx->format.fmt.pix_mp.plane_fmt[i].sizeimage :
++                          ctx->format.fmt.pix.sizeimage;
++            int fd;
++
++            if (!size)
++                return AVERROR(EINVAL);
++            fd = v4l2_dmabuf_alloc(size);
++            if (fd < 0)
++                return fd;
++            avbuf->plane_info[i].dmabuf_fd = fd;
++            avbuf->plane_info[i].length = size;
++            avbuf->plane_info[i].mm_addr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            if (avbuf->plane_info[i].mm_addr == MAP_FAILED) {
++                avbuf->plane_info[i].mm_addr = NULL;
++                return AVERROR(errno);
++            }
++            if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
++                avbuf->planes[i].m.fd = fd;
++                avbuf->planes[i].length = size;
++            } else {
++                avbuf->buf.m.fd = fd;
++                avbuf->buf.length = size;
++            }
++            continue;
++#else
++            return AVERROR(ENOSYS);
++#endif
++        }
++
+         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+             avbuf->plane_info[i].length = avbuf->buf.m.planes[i].length;
+             avbuf->plane_info[i].mm_addr = mmap(NULL, avbuf->buf.m.planes[i].length,
+@@ -561,8 +645,11 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
+                                           buf_to_m2mctx(avbuf)->fd, avbuf->buf.m.offset);
+         }
+ 
+-        if (avbuf->plane_info[i].mm_addr == MAP_FAILED)
+-            return AVERROR(ENOMEM);
++        if (avbuf->plane_info[i].mm_addr == MAP_FAILED) {
++            /* e.g. ENODEV: the driver hands out MMAP buffers but cannot map them */
++            avbuf->plane_info[i].mm_addr = NULL;
++            return AVERROR(errno);
++        }
+     }
+ 
+     avbuf->status = V4L2BUF_AVAILABLE;
+@@ -584,7 +671,25 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
+ 
+ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf)
+ {
+-    int ret;
++    int ret, i;
++
++    if (avbuf->buf.memory == V4L2_MEMORY_DMABUF) {
++        /* the CPU is done with the frame it read; the driver needs the dma-bufs named again */
++        if (avbuf->cpu_reading) {
++            for (i = 0; i < avbuf->num_planes; i++)
++                v4l2_dmabuf_sync(avbuf, i, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++            avbuf->cpu_reading = 0;
++        }
++        if (V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type)) {
++            for (i = 0; i < avbuf->num_planes; i++) {
++                avbuf->planes[i].m.fd = avbuf->plane_info[i].dmabuf_fd;
++                avbuf->planes[i].length = avbuf->plane_info[i].length;
++            }
++        } else {
++            avbuf->buf.m.fd = avbuf->plane_info[0].dmabuf_fd;
++            avbuf->buf.length = avbuf->plane_info[0].length;
++        }
++    }
+ 
+     avbuf->buf.flags = avbuf->flags;
+ 
+@@ -596,3 +701,32 @@ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf)
+ 
+     return 0;
+ }
++
++void ff_v4l2_buffer_begin_cpu_read(V4L2Buffer* avbuf)
++{
++    int i;
++
++    if (avbuf->buf.memory != V4L2_MEMORY_DMABUF || avbuf->cpu_reading)
++        return;
++    for (i = 0; i < avbuf->num_planes; i++)
++        v4l2_dmabuf_sync(avbuf, i, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++    avbuf->cpu_reading = 1;
++}
++
++void ff_v4l2_buffer_free(V4L2Buffer* avbuf)
++{
++    int i;
++
++    for (i = 0; i < VIDEO_MAX_PLANES; i++) {
++        struct V4L2Plane_info *p = &avbuf->plane_info[i];
++
++        if (p->mm_addr && p->length)
++            if (munmap(p->mm_addr, p->length) < 0)
++                av_log(logger(avbuf), AV_LOG_ERROR, "%s unmap plane (%s))\n",
++                       avbuf->context->name, av_err2str(AVERROR(errno)));
++        p->mm_addr = NULL;
++        if (p->dmabuf_fd >= 0)
++            close(p->dmabuf_fd);
++        p->dmabuf_fd = -1;
++    }
++}
+diff --git a/libavcodec/v4l2_buffers.h b/libavcodec/v4l2_buffers.h
+index e35b161..4db5b9a 100644
+--- a/libavcodec/v4l2_buffers.h
++++ b/libavcodec/v4l2_buffers.h
+@@ -55,6 +55,8 @@ typedef struct V4L2Buffer {
+         int bytesperline;
+         void * mm_addr;
+         size_t length;
++        /* with V4L2_MEMORY_DMABUF: the dma-buf behind mm_addr, -1 otherwise */
++        int dmabuf_fd;
+     } plane_info[VIDEO_MAX_PLANES];
+ 
+     int num_planes;
+@@ -66,6 +68,9 @@ typedef struct V4L2Buffer {
+     int flags;
+     enum V4L2Buffer_status status;
+ 
++    /* with V4L2_MEMORY_DMABUF: the CPU has started reading the dma-bufs (DMA_BUF_IOCTL_SYNC) */
++    int cpu_reading;
++
+ } V4L2Buffer;
+ 
+ /**
+@@ -130,5 +135,17 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index);
+  */
+ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf);
+ 
++/**
++ * Starts the CPU's access to a buffer just dequeued from a capture queue (V4L2_MEMORY_DMABUF only;
++ * nothing to do with MMAP). ff_v4l2_buffer_enqueue() ends it.
++ */
++void ff_v4l2_buffer_begin_cpu_read(V4L2Buffer* avbuf);
++
++/**
++ * Releases what ff_v4l2_buffer_initialize() set up for one buffer: its mappings, and with
++ * V4L2_MEMORY_DMABUF its dma-bufs.
++ */
++void ff_v4l2_buffer_free(V4L2Buffer* avbuf);
++
+ 
+ #endif // AVCODEC_V4L2_BUFFERS_H
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index be1df37..082f503 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -27,6 +27,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include "config.h"
+ #include "libavutil/mem.h"
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
+@@ -377,7 +378,7 @@ start:
+ 
+ dequeue:
+         memset(&buf, 0, sizeof(buf));
+-        buf.memory = V4L2_MEMORY_MMAP;
++        buf.memory = ctx->memory;
+         buf.type = ctx->type;
+         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+             memset(planes, 0, sizeof(planes));
+@@ -416,6 +417,8 @@ dequeue:
+             memcpy(avbuf->planes, planes, sizeof(planes));
+             avbuf->buf.m.planes = avbuf->planes;
+         }
++        if (!V4L2_TYPE_IS_OUTPUT(ctx->type))
++            ff_v4l2_buffer_begin_cpu_read(avbuf);
+         return avbuf;
+     }
+ 
+@@ -444,22 +447,14 @@ static V4L2Buffer* v4l2_getfree_v4l2buf(V4L2Context *ctx)
+ static int v4l2_release_buffers(V4L2Context* ctx)
+ {
+     struct v4l2_requestbuffers req = {
+-        .memory = V4L2_MEMORY_MMAP,
++        .memory = ctx->memory,
+         .type = ctx->type,
+         .count = 0, /* 0 -> unmaps buffers from the driver */
+     };
+-    int i, j;
+-
+-    for (i = 0; i < ctx->num_buffers; i++) {
+-        V4L2Buffer *buffer = &ctx->buffers[i];
++    int i;
+ 
+-        for (j = 0; j < buffer->num_planes; j++) {
+-            struct V4L2Plane_info *p = &buffer->plane_info[j];
+-            if (p->mm_addr && p->length)
+-                if (munmap(p->mm_addr, p->length) < 0)
+-                    av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
+-        }
+-    }
++    for (i = 0; i < ctx->num_buffers; i++)
++        ff_v4l2_buffer_free(&ctx->buffers[i]);
+ 
+     return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
+ }
+@@ -714,7 +709,7 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+ {
+     V4L2m2mContext *s = ctx_to_m2mctx(ctx);
+     struct v4l2_requestbuffers req;
+-    int ret, i;
++    int ret, i, j, wanted;
+ 
+     if (!v4l2_type_supported(ctx)) {
+         av_log(logger(ctx), AV_LOG_ERROR, "type %i not supported\n", ctx->type);
+@@ -725,9 +720,14 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+     if (ret)
+         av_log(logger(ctx), AV_LOG_ERROR, "%s VIDIOC_G_FMT failed\n", ctx->name);
+ 
++    if (!ctx->memory)
++        ctx->memory = V4L2_MEMORY_MMAP;
++    wanted = ctx->num_buffers;
++
++retry:
+     memset(&req, 0, sizeof(req));
+-    req.count = ctx->num_buffers;
+-    req.memory = V4L2_MEMORY_MMAP;
++    req.count = wanted;
++    req.memory = ctx->memory;
+     req.type = ctx->type;
+     ret = ioctl(s->fd, VIDIOC_REQBUFS, &req);
+     if (ret < 0) {
+@@ -741,11 +741,27 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+         av_log(logger(ctx), AV_LOG_ERROR, "%s malloc enomem\n", ctx->name);
+         return AVERROR(ENOMEM);
+     }
++    for (i = 0; i < ctx->num_buffers; i++)
++        for (j = 0; j < VIDEO_MAX_PLANES; j++)
++            ctx->buffers[i].plane_info[j].dmabuf_fd = -1;
+ 
+     for (i = 0; i < req.count; i++) {
+         ctx->buffers[i].context = ctx;
+         ret = ff_v4l2_buffer_initialize(&ctx->buffers[i], i);
+         if (ret < 0) {
++#if HAVE_LINUX_DMA_HEAP_H && defined(V4L2_BUF_CAP_SUPPORTS_DMABUF)
++            /* Some drivers (Qualcomm's msm_vidc) hand out MMAP buffers they cannot map, and
++             * support DMABUF instead: bring our own memory from the system DMA heap. */
++            if (ctx->memory == V4L2_MEMORY_MMAP && i == 0 && ret == AVERROR(ENODEV) &&
++                (req.capabilities & V4L2_BUF_CAP_SUPPORTS_DMABUF)) {
++                av_log(logger(ctx), AV_LOG_VERBOSE, "%s: the driver cannot map its buffers, "
++                       "using DMABUF buffers from the system DMA heap\n", ctx->name);
++                v4l2_release_buffers(ctx);
++                av_freep(&ctx->buffers);
++                ctx->memory = V4L2_MEMORY_DMABUF;
++                goto retry;
++            }
++#endif
+             av_log(logger(ctx), AV_LOG_ERROR, "%s buffer[%d] initialization (%s)\n", ctx->name, i, av_err2str(ret));
+             goto error;
+         }
+diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+index fdd5cf5..ba32861 100644
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -65,6 +65,13 @@ typedef struct V4L2Context {
+      */
+     struct v4l2_format format;
+ 
++    /**
++     * How the buffers' memory is provided: V4L2_MEMORY_MMAP (the driver's, mapped; 0 means this
++     * too), or V4L2_MEMORY_DMABUF (dma-bufs from a DMA heap, mapped) for drivers that offer MMAP
++     * buffers but cannot map them, as Qualcomm's msm_vidc. Kept across re-initialisations.
++     */
++    enum v4l2_memory memory;
++
+     /**
+      * Width and height of the frames it produces (in case of a capture context, e.g. when decoding)
+      * or accepts (in case of an output context, e.g. when encoding).

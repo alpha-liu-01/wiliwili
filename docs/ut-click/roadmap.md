@@ -105,33 +105,147 @@ position or make a window floating.
 
 ## Phase 3: hardware decoding
 
-- Route: mpv `hwdec=v4l2m2m-copy` → FFmpeg's `h264_v4l2m2m` / `hevc_v4l2m2m` → `/dev/video32`/`33`
-  (`msm_vidc`). The `-copy` path copies decoded frames back to memory; zero-copy into hybris EGL is
-  unlikely to work and is not a goal at first.
-- **No AV1 hardware decoder on the phone**: prefer H.264/H.265 when hardware decoding is on
-  (`VIDEO_CODEC` setting). Consider a sensible default for this platform.
-- Today, with hardware decoding on (`auto-safe`), mpv probes VA-API and VDPAU, which this phone does not
-  have (`Failed to open VDPAU backend libvdpau_nvidia.so`), and falls back to software decoding.
-- Add `v4l2m2m-copy` to wiliwili's hardware decoding choices (`PLAYER_HWDEC`), or a platform default.
-- Measure with the test table in [wiliwili-click.md](wiliwili-click.md): dropped frames, CPU, watts,
-  30 minutes of battery and temperature, software against hardware.
-- If v4l2m2m does not work: Android's MediaCodec through libhybris (as UT's own media stack does), which
-  is a lot more work. Only if needed.
+### What the phone's decoder can do (2026-12-05)
+
+Probed with V4L2 ioctls from Python, as the `phablet` user (no root):
+
+- `/dev/video32` is Qualcomm's decoder (`msm_vidc_driver`, `msm_vidc_decoder`), `/dev/video33` the
+  encoder. The decoder takes **H.264, H.265, VP9, HEIC and AV1** (`AV10`): the hardware does AV1 (the
+  earlier "no AV1" was only FFmpeg 6.1 having no AV1 wrapper). It gives `Q08C` (Qualcomm's compressed
+  UBWC layout), **NV12** and NV21.
+- **FFmpeg's `v4l2m2m` cannot work with it as it is**: FFmpeg only uses `MMAP` buffers; the driver hands
+  them out (`REQBUFS` and `QUERYBUF` succeed) but cannot map them (`mmap`: `ENODEV`), so mpv's
+  `v4l2m2m-copy` fails with `output buffer[0] initialization (Cannot allocate memory)`.
+- **`DMABUF` buffers work.** `/dev/dma_heap/system` is open to every user. A minimal stateful decoder
+  in Python (dma-bufs from that heap for the stream and the frames) decoded every frame of each test
+  stream, with correct pictures (compared with FFmpeg's own decode). Two things the driver insists on:
+  the stream format must carry the picture size (0×0 makes `STREAMON` fail with `EINVAL`, nothing in
+  the kernel log), and it pads the picture to 16 lines (1920×1088, 3840×2176; NV12, stride = width).
+- Reading a decoded 1080p frame (3 MB) back from its dma-buf: 3-5 ms in Python; a copy path is cheap.
+
+Test streams made with FFmpeg (`testsrc2`), 10 s each; CPU seconds used for those 10 s:
+
+| Stream | Software (bundled mpv, untimed) | Hardware (the Python decoder) |
+| --- | --- | --- |
+| 1080p60 H.264, 6 Mb/s | 826 fps, 3.2 s CPU | 821 fps, 0.30 s CPU |
+| 1080p60 H.265, 4 Mb/s | 488 fps, 5.5 s | 1025 fps, 0.28 s |
+| 4K30 H.265, 12 Mb/s | 160 fps, 11.2 s | 308 fps, 0.27 s |
+| 1080p60 AV1, 3 Mb/s | 193 fps, 8.6 s | 745 fps, 0.35 s |
+
+Hardware decoding takes 10-40 times less CPU (the Python figures include the script's own work).
+
+For comparison, real playback in wiliwili with software decoding (1080p+ H.264, quality 112, vsync on,
+the cable out): no dropped frames, wiliwili 71 % of one core, GPU 54 % busy at 231 MHz, 2.5 W for the
+whole phone, screen included.
+
+### Hardware decoding in wiliwili (2026-12-05)
+
+Our own FFmpeg 9.1, mpv 0.42 and libplacebo 7.387 (`scripts/ubuntu-touch/build_media.sh`: 12 MB of
+libraries; the bundle went from 66 MB and 39 libraries to 32 MB and 8), with five FFmpeg patches in
+`scripts/ubuntu-touch/patches/ffmpeg/`, each written for upstream:
+
+1. DMABUF buffers from the system DMA heap when the driver cannot map its own (msm_vidc's `MMAP`
+   buffers fail `mmap` with `ENODEV`); drivers that can map theirs keep the old path.
+2. An `av1_v4l2m2m` decoder, with both stateful AV1 fourccs: upstream Linux's `AV01`, Qualcomm's `AV10`.
+3. A capture format FFmpeg can read: msm_vidc offers its compressed `Q08C` first and makes it the default.
+4. Restarting the capture queue when the driver refuses `V4L2_DEC_CMD_START` after a source change
+   (msm_vidc does).
+5. Flushing (seeking), the end of a stream (no endless wait after the `LAST` buffer), and replaying
+   after a drain: msm_vidc resumes only with `V4L2_DEC_CMD_START`, which it accepts only once the drain
+   has delivered its `LAST` buffer and while its queues still stream.
+
+wiliwili: a CMake setting `MPV_HWDEC_DEFAULT` (hardware decoding on by default with that method;
+`v4l2m2m-copy` in this build), and a `-copy` method is kept when the mirror filter needs copies.
+
+With the test streams through mpv (`hwdec=v4l2m2m-copy`, the copy included), CPU time per 10 s of
+1080p60: H.264 0.5 s (software 3.3 s), H.265 0.5 s (5.5 s), AV1 0.6 s (8.2 s); 4K30 H.265 0.3 s (11.2 s).
+Seeking and replaying after the end work for all of them (AV1 needed the drain wait of patch 5).
+
+In wiliwili (the maintainer, 2026-12-05): H.264, H.265 and AV1 play with sound, seeking works, the
+volume keys work.
+
+Testing notes: the decoder reports nothing in the kernel log at its default level, but its refusals
+are logged (`msm_vidc_..._state: (CMD_START) not allowed, sub_state (...)`) and name the state.
+`V4L2_DEC_CMD_START` is 0 (2 is `PAUSE`: "invalid cmd 0x2"). Long tests run on the phone as a user
+service (`systemd-run --user`), so a USB reset does not end them.
+
+### Zero-copy (integrated 2026-12-05)
+
+The copy path copies each decoded frame from its dma-buf into memory, and mpv uploads it to the GPU
+again. The phone's EGL cannot import dma-bufs (no `EGL_EXT_image_dma_buf_import`), so mpv's own
+zero-copy route (`drmprime`) is closed; Android's way works instead:
+
+1. libhybris' gralloc (`libgralloc.so.1`, `hybris_gralloc_allocate`; `eglHybrisCreateNativeBuffer`
+   fails for every format) allocates Qualcomm video NV12 buffers (format `0x7FA30C04`, usage texture +
+   video decoder): 3,133,440 bytes for 1080p, stride 1920, height 1088, exactly the decoder's layout.
+   The handle has 2 dma-bufs (pixels, metadata) and 26 ints.
+2. The decoder takes the pixel dma-buf as a `DMABUF` capture buffer and decodes into it.
+3. `eglHybrisCreateRemoteBuffer` and `eglCreateImageKHR` (`EGL_NATIVE_BUFFER_ANDROID`) make an EGLImage
+   of it, sampled as `GL_TEXTURE_EXTERNAL_OES`: the GPU converts YUV to RGB itself.
+
+In the build:
+- FFmpeg patch 6: the V4L2 decoders offer `DRM_PRIME` output with a frame pool from the application
+  (`AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX`, DRM device type); the pool's dma-bufs become the capture
+  buffers. FFmpeg is now built with libdrm (the phone has it) for the DRM frame type.
+- mpv patch 1 (`patches/mpv/`): pool parameters for wrapper decoders without a hwaccel (from the
+  stream), and the V4L2 wrappers keep their `v4l2m2m-copy` method next to the new `drm` one.
+- mpv patch 2: the `hybris` hwdec: fills the pool with gralloc buffers, maps frames to EGLImages (one
+  per buffer, kept), loads libhybris at run time (no build dependency; inactive elsewhere).
+- wiliwili: `MPV_HWDEC_DEFAULT=drm,v4l2m2m-copy` (zero copy first); the mirror filter uses the list's
+  `-copy` methods.
+
+Found on the way:
+- **libhybris closes the descriptors given to `eglHybrisCreateRemoteBuffer`** with the buffer. Passing
+  the buffer's own made the decoder's next `QBUF` fail (`EINVAL`), and in mpv ended in an IOMMU fault
+  that took the video core down (`arm-smmu ... context fault from ...vidc`, firmware "system error",
+  `CORE_DEINIT`; it comes back with the next session). The interop passes copies.
+- **Colours**: the GPU converts with the colour space in the buffer's gralloc metadata, BT.601 by
+  default, so BT.709 video came out wrong (75% bars: green 222 became 255). EGL's YUV hints are accepted
+  but ignored. The interop writes the stream's colour space into Qualcomm's metadata (`MetaData_t` in
+  `QtiGrallocPriv.h`: color aspects at +0x28, `isStandardMetadataSet[DATASPACE]` at +0x71c4+17; the
+  layout recognised by the buffer's name at +0x60c0) before the import: the bars then match mpv's own
+  conversion within 1-3 levels.
+
+Measured with `probe/mpv-render.py` (mpv's render API into a GLES pbuffer, as wiliwili uses it; CPU of
+the whole test process, its Python loop included), 5 s each:
+
+| Clip | Copy | Zero-copy |
+| --- | --- | --- |
+| 1080p60 H.264 | 47 % of a core | 20 % |
+| 1080p60 H.265 | 46 % | 20 % |
+| 1080p60 AV1 | 52 % | 25 % |
+| 4K30 H.265 | 50 % | 13 % |
+
+Still open: AV1 frames come out with duplicate timestamps (about 80 drops in 5 s with either path, and
+mpv's "Invalid video timestamp"); 10-bit (HDR) streams: the decoder's capture formats for them are not
+handled, so mpv falls back to software.
 
 ## Phase 4: phone fit
 
+- **Fullscreen: done (2026-12-05).** Lomiri honours `xdg_toplevel.set_fullscreen` (the window gets the
+  whole 2780×1264, no top bar), but two things kept wiliwili from asking: borealis' desktop toolchain
+  drops `-DNDEBUG` from release builds, and wiliwili defaults to fullscreen only with it (`build.sh`
+  now passes it); and SDL 2.30 drops the fullscreen a window was created with when the compositor's
+  first configure does not say fullscreen, without ever asking (Mir's does not). borealis' SDL backend
+  now asks once more once the window is configured (a borealis change: its own fork and PR).
+- **Wayland protocols Lomiri offers** (Mir 1.8, from `WAYLAND_DEBUG`): `xdg_wm_base` (and
+  `zxdg_shell_v6`, `wl_shell`), `qt_windowmanager`, `android_wlegl`, and the core ones. No text-input,
+  idle-inhibit or decoration protocols: the on-screen keyboard and screen blanking below need another
+  way than SDL's Wayland code.
 - **Orientation and scale**: landscape only (decided 2026-12-05). Ask Lomiri for landscape and
   fullscreen (borealis' SDL backend already does both on Android: `SDL_HINT_ORIENTATIONS`,
   fullscreen); check borealis' scaling at the phone's DPI.
 - **Text input** (search, comments): Lomiri's on-screen keyboard through Wayland's text-input protocol.
   borealis' SDL IME already calls `SDL_StartTextInput`, which SDL 2.30 maps to `text-input-v3` on
-  Wayland. To check: which text-input version Mir offers, and whether Lomiri's keyboard shows. Logging
-  in by QR code needs no keyboard.
+  Wayland. Checked 2026-12-05: Mir offers no text-input protocol at all, so SDL cannot reach Lomiri's
+  keyboard this way; the way Lomiri's own apps reach it (maliit, `QT_IM_MODULE=maliit`) is to look at.
+  Logging in by QR code needs no keyboard.
 - **Lifecycle**: Lomiri suspends apps in the background, so audio-only playback stops. Decide whether
   that is acceptable, or whether to ask for a lifecycle exception.
 - **Screen blanking** during playback: borealis calls `SDL_DisableScreenSaver` while video plays; SDL
-  uses Wayland's `idle-inhibit` protocol or the D-Bus screensaver interface. Check whether Lomiri honours
-  either; if not, ask Ubuntu Touch's display service (repowerd) directly.
+  uses Wayland's `idle-inhibit` protocol (Mir offers none, checked 2026-12-05) or the D-Bus screensaver
+  interface. Check whether Lomiri honours the D-Bus one; if not, ask Ubuntu Touch's display service
+  (repowerd) directly.
 - **Paths**: config and cache under the click's own folders (`~/.config/<app id>/`,
   `~/.cache/<app id>/`), resources found from the click's install folder, not the current directory
   (`CUSTOM_RESOURCES_DIR`, or the `-DINSTALL=ON` layout).

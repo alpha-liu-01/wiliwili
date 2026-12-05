@@ -1,0 +1,588 @@
+From 543954bb6e48e75ecd47a6b74394083340f726e2 Mon Sep 17 00:00:00 2001
+From: wiliwili-ut <noreply@localhost>
+Date: Sat, 5 Dec 2026 15:25:30 -0500
+Subject: [PATCH 2/2] hwdec_hybris: zero-copy hwdec with Android gralloc
+ buffers on libhybris
+
+libhybris systems (Linux on Android drivers, e.g. Ubuntu Touch) have
+Android's EGL: it imports gralloc buffers (EGL_ANDROID_image_native_buffer)
+but not plain dma-bufs, so the drmprime interop cannot be used. This
+driver gives the decoder's DRM_PRIME frame pool gralloc video buffers
+(through libhybris' libgralloc; Qualcomm's NV12 video layout, which
+msm_vidc decodes into) and maps decoded frames to EGLImages of them
+(eglHybrisCreateRemoteBuffer, EGL_NATIVE_BUFFER_ANDROID), kept per
+buffer and sampled as external textures: the GPU converts YUV to RGB.
+
+The GPU takes the conversion's matrix and range from the buffer's gralloc
+metadata, BT.601 by default. With Qualcomm's gralloc (its metadata layout
+recognised by a known field), the stream's colour space is written there
+before the buffer is imported; the textures are full-range RGB in the
+stream's primaries and transfer. Checked on Snapdragon 8 Elite with BT.709
+75% colour bars: the GPU's output matches mpv's own conversion.
+
+libhybris and EGL are loaded at run time (option "hybris", no build
+dependency beyond FFmpeg's DRM frames header); without them the driver
+does not load.
+---
+ meson.build                    |  11 +
+ meson.options                  |   1 +
+ video/hwdec.c                  |   3 +
+ video/hwdec.h                  |   1 +
+ video/out/gpu/hwdec.c          |   4 +
+ video/out/hwdec/hwdec_hybris.c | 465 +++++++++++++++++++++++++++++++++
+ 6 files changed, 485 insertions(+)
+ create mode 100644 video/out/hwdec/hwdec_hybris.c
+
+diff --git a/meson.build b/meson.build
+index b15f310..c0e015b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1429,6 +1429,17 @@ if features['android-media-ndk']
+     sources += files('video/out/hwdec/hwdec_aimagereader.c')
+ endif
+ 
++# libhybris is loaded at run time: nothing to find here
++hybris = get_option('hybris').require(
++    features['gl'] and host_machine.system() == 'linux' and
++    cc.has_header('libavutil/hwcontext_drm.h', dependencies: libavutil),
++    error_message: 'gl and FFmpeg\'s DRM frames are needed',
++)
++features += {'hybris': hybris.allowed()}
++if features['hybris']
++    sources += files('video/out/hwdec/hwdec_hybris.c')
++endif
++
+ d3d_hwaccel = get_option('d3d-hwaccel').require(
+     win32,
+     error_message: 'the os is not win32!',
+diff --git a/meson.options b/meson.options
+index 3211082..2935c05 100644
+--- a/meson.options
++++ b/meson.options
+@@ -99,6 +99,7 @@ option('xv', type: 'feature', value: 'auto', description: 'Xv video output')
+ 
+ # hwaccel features
+ option('android-media-ndk', type: 'feature', value: 'auto', description: 'Android Media APIs')
++option('hybris', type: 'feature', value: 'auto', description: 'zero-copy hwdec with Android gralloc buffers on libhybris (loaded at run time)')
+ option('cuda-hwaccel', type: 'feature', value: 'auto', description: 'CUDA acceleration')
+ option('cuda-interop', type: 'feature', value: 'auto', description: 'CUDA with graphics interop')
+ option('d3d-hwaccel', type: 'feature', value: 'auto', description: 'D3D11VA hwaccel')
+diff --git a/video/hwdec.c b/video/hwdec.c
+index cf9f2d2..6f13834 100644
+--- a/video/hwdec.c
++++ b/video/hwdec.c
+@@ -127,6 +127,9 @@ static const struct hwcontext_fns *const hwcontext_fns[] = {
+ #if HAVE_DRM
+     &hwcontext_fns_drmprime,
+ #endif
++#if HAVE_HYBRIS
++    &hwcontext_fns_hybris,
++#endif
+ #if HAVE_VAAPI
+     &hwcontext_fns_vaapi,
+ #endif
+diff --git a/video/hwdec.h b/video/hwdec.h
+index 6b62eb8..9291009 100644
+--- a/video/hwdec.h
++++ b/video/hwdec.h
+@@ -121,6 +121,7 @@ const struct hwcontext_fns *hwdec_get_hwcontext_fns(int av_hwdevice_type);
+ extern const struct hwcontext_fns hwcontext_fns_cuda;
+ extern const struct hwcontext_fns hwcontext_fns_d3d11;
+ extern const struct hwcontext_fns hwcontext_fns_drmprime;
++extern const struct hwcontext_fns hwcontext_fns_hybris;
+ extern const struct hwcontext_fns hwcontext_fns_dxva2;
+ extern const struct hwcontext_fns hwcontext_fns_vaapi;
+ extern const struct hwcontext_fns hwcontext_fns_vdpau;
+diff --git a/video/out/gpu/hwdec.c b/video/out/gpu/hwdec.c
+index 7212078..9d887b6 100644
+--- a/video/out/gpu/hwdec.c
++++ b/video/out/gpu/hwdec.c
+@@ -37,6 +37,7 @@ extern const struct ra_hwdec_driver ra_hwdec_cuda;
+ extern const struct ra_hwdec_driver ra_hwdec_drmprime;
+ extern const struct ra_hwdec_driver ra_hwdec_drmprime_overlay;
+ extern const struct ra_hwdec_driver ra_hwdec_aimagereader;
++extern const struct ra_hwdec_driver ra_hwdec_hybris;
+ extern const struct ra_hwdec_driver ra_hwdec_vulkan;
+ 
+ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
+@@ -76,6 +77,9 @@ const struct ra_hwdec_driver *const ra_hwdec_drivers[] = {
+ #if HAVE_ANDROID_MEDIA_NDK
+     &ra_hwdec_aimagereader,
+ #endif
++#if HAVE_HYBRIS
++    &ra_hwdec_hybris,
++#endif
+ #if HAVE_VULKAN
+     &ra_hwdec_vulkan,
+ #endif
+diff --git a/video/out/hwdec/hwdec_hybris.c b/video/out/hwdec/hwdec_hybris.c
+new file mode 100644
+index 0000000..125e73b
+--- /dev/null
++++ b/video/out/hwdec/hwdec_hybris.c
+@@ -0,0 +1,465 @@
++/*
++ * This file is part of mpv.
++ *
++ * mpv is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * mpv is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++/*
++ * Zero-copy hardware decoding on libhybris systems (Linux on Android drivers, e.g. Ubuntu Touch).
++ *
++ * Their EGL is Android's: it imports Android gralloc buffers (EGL_ANDROID_image_native_buffer),
++ * but not plain dma-bufs (no EGL_EXT_image_dma_buf_import). So the decoder's output memory comes
++ * from gralloc: this driver supplies the decoder's pool of DRM_PRIME frames (V4L2 stateful decoders
++ * in FFmpeg take a user pool), each frame a gralloc video buffer whose dma-buf the decoder writes
++ * into, and maps decoded frames to EGLImages of those buffers, sampled as external textures (the
++ * GPU converts YUV to RGB). libhybris is loaded at run time; without it the driver does not load.
++ */
++
++#include <dlfcn.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <stdatomic.h>
++#include <unistd.h>
++
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_drm.h>
++
++#include "common/common.h"
++#include "osdep/threads.h"
++#include "video/hwdec.h"
++#include "video/out/gpu/hwdec.h"
++#include "video/out/opengl/ra_gl.h"
++#include "video/out/opengl/utils.h"
++
++typedef void *EGLDisplay_;
++typedef void *EGLContext_;
++typedef void *EGLImage_;
++typedef void *EGLClientBuffer_;
++typedef unsigned int EGLBoolean_;
++
++#define EGL_NONE_                   0x3038
++#define EGL_EXTENSIONS_             0x3055
++#define EGL_IMAGE_PRESERVED_KHR_    0x30D2
++#define EGL_NATIVE_BUFFER_ANDROID_  0x3140
++#define EGL_TRUE_                   1
++
++// Qualcomm's video NV12 (gralloc's HAL_PIXEL_FORMAT_NV12_VENUS): the layout msm_vidc decodes into.
++#define GRALLOC_FORMAT_NV12_VENUS   0x7FA30C04
++#define GRALLOC_USAGE_HW_TEXTURE    0x00000100
++#define GRALLOC_USAGE_VIDEO_DECODER 0x00400000
++#define GRALLOC_USAGE (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_VIDEO_DECODER)
++
++#define DRM_FORMAT_NV12_ (('N') | ('V' << 8) | ('1' << 16) | ('2' << 24))
++
++// The GPU converts YUV with the colour space in the buffer's gralloc metadata (BT.601 by default).
++// Qualcomm's metadata (the handle's second dma-buf: MetaData_t, QtiGrallocPriv.h): the color
++// aspects, the standard metadata types marked as set (DATASPACE is derived from the color aspects),
++// and the buffer's name, checked to tell that the layout is the one known here.
++#define QTI_META_OPERATION      0x0000  // int32: COLOR_METADATA = 0x2
++#define QTI_META_COLOR          0x0028  // int32 primaries, range, transfer, matrix
++#define QTI_META_NAME           0x60c0  // char[256]
++#define QTI_META_STD_SET        0x71c4  // bool[512], indexed by StandardMetadataType
++#define QTI_META_SIZE_MIN       0x73c4
++#define QTI_STD_DATASPACE       17
++#define QTI_OP_COLOR_METADATA   0x2
++#define HYBRIS_BUFFER_NAME      "hybris-gralloc"
++
++
++// Android's native_handle_t: its file descriptors, then its integers, follow the header.
++struct native_handle {
++    int version;
++    int num_fds;
++    int num_ints;
++    int data[];
++};
++
++// libhybris and EGL, loaded once for the process (the frame pool outlives any one driver).
++static struct {
++    bool ok;
++    int (*gralloc_initialize)(int framebuffer);
++    int (*gralloc_allocate)(int w, int h, int format, int usage,
++                            const struct native_handle **handle, uint32_t *stride);
++    int (*gralloc_release)(const struct native_handle *handle, int was_allocated);
++    EGLDisplay_ (*GetCurrentDisplay)(void);
++    EGLContext_ (*GetCurrentContext)(void);
++    const char *(*QueryString)(EGLDisplay_ dpy, int name);
++    EGLBoolean_ (*CreateRemoteBuffer)(int w, int h, int usage, int format, int stride,
++                                      int num_ints, int *ints, int num_fds, int *fds,
++                                      EGLClientBuffer_ *buffer);
++    EGLBoolean_ (*ReleaseNativeBuffer)(EGLClientBuffer_ buffer);
++    EGLImage_ (*CreateImageKHR)(EGLDisplay_ dpy, EGLContext_ ctx, unsigned int target,
++                                EGLClientBuffer_ buffer, const int *attribs);
++    EGLBoolean_ (*DestroyImageKHR)(EGLDisplay_ dpy, EGLImage_ image);
++    void (*EGLImageTargetTexture2DOES)(unsigned int target, EGLImage_ image);
++} hy;
++
++static mp_once hy_once = MP_STATIC_ONCE_INITIALIZER;
++
++static void hy_load(void)
++{
++    void *gralloc = dlopen("libgralloc.so.1", RTLD_NOW | RTLD_LOCAL);
++    void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!gralloc || !egl)
++        return;
++    void *(*get_proc)(const char *) = dlsym(egl, "eglGetProcAddress");
++    hy.gralloc_initialize = dlsym(gralloc, "hybris_gralloc_initialize");
++    hy.gralloc_allocate = dlsym(gralloc, "hybris_gralloc_allocate");
++    hy.gralloc_release = dlsym(gralloc, "hybris_gralloc_release");
++    hy.GetCurrentDisplay = dlsym(egl, "eglGetCurrentDisplay");
++    hy.GetCurrentContext = dlsym(egl, "eglGetCurrentContext");
++    hy.QueryString = dlsym(egl, "eglQueryString");
++    if (!get_proc || !hy.gralloc_initialize || !hy.gralloc_allocate || !hy.gralloc_release ||
++        !hy.GetCurrentDisplay || !hy.GetCurrentContext || !hy.QueryString)
++        return;
++    hy.CreateRemoteBuffer = get_proc("eglHybrisCreateRemoteBuffer");
++    hy.ReleaseNativeBuffer = get_proc("eglHybrisReleaseNativeBuffer");
++    hy.CreateImageKHR = get_proc("eglCreateImageKHR");
++    hy.DestroyImageKHR = get_proc("eglDestroyImageKHR");
++    hy.EGLImageTargetTexture2DOES = get_proc("glEGLImageTargetTexture2DOES");
++    if (!hy.CreateRemoteBuffer || !hy.ReleaseNativeBuffer || !hy.CreateImageKHR ||
++        !hy.DestroyImageKHR || !hy.EGLImageTargetTexture2DOES)
++        return;
++    // returns the gralloc version found (0 to 4 so far), negative on failure
++    if (hy.gralloc_initialize(0) < 0)
++        return;
++    hy.ok = true;
++}
++
++static bool hy_available(void)
++{
++    mp_exec_once(&hy_once, hy_load);
++    return hy.ok;
++}
++
++// One frame of the pool. The descriptor comes first: frames carry a pointer to it (data[0]).
++struct hybris_buf {
++    AVDRMFrameDescriptor desc;
++    uint32_t magic;
++    const struct native_handle *handle;
++    int w, h;
++    uint32_t stride;
++    // the EGLImage of this buffer, made by the mapper on first use and kept with the buffer
++    EGLDisplay_ dpy;
++    EGLClientBuffer_ client;
++    EGLImage_ image;
++    // gralloc's metadata, mapped (NULL if its layout is not the known one), and the colour space
++    // written into it (0: none yet)
++    uint8_t *meta;
++    size_t meta_size;
++    uint32_t csp;
++};
++
++#define HYBRIS_BUF_MAGIC 0x68796272 // "hybr"
++
++static void release_image(struct hybris_buf *b)
++{
++    if (b->image)
++        hy.DestroyImageKHR(b->dpy, b->image);
++    if (b->client)
++        hy.ReleaseNativeBuffer(b->client);
++    b->image = NULL;
++    b->client = NULL;
++}
++
++static void buf_free(void *opaque, uint8_t *data)
++{
++    struct hybris_buf *b = (struct hybris_buf *)data;
++    if (b->meta)
++        munmap(b->meta, b->meta_size);
++    release_image(b);
++    if (b->handle)
++        hy.gralloc_release(b->handle, 1);
++    av_free(b);
++}
++
++static AVBufferRef *buf_alloc(void *opaque, size_t size)
++{
++    AVHWFramesContext *fctx = opaque;
++    struct hybris_buf *b = av_mallocz(sizeof(*b));
++    if (!b)
++        return NULL;
++    b->magic = HYBRIS_BUF_MAGIC;
++    b->w = fctx->width;
++    b->h = fctx->height;
++    if (hy.gralloc_allocate(b->w, b->h, GRALLOC_FORMAT_NV12_VENUS, GRALLOC_USAGE,
++                            &b->handle, &b->stride) || !b->handle || b->handle->num_fds < 1)
++    {
++        b->handle = NULL;
++        av_free(b);
++        return NULL;
++    }
++    // the pixels are the handle's first dma-buf (the second holds gralloc's metadata)
++    int fd = b->handle->data[0];
++    off_t bytes = lseek(fd, 0, SEEK_END);
++    // the chroma plane follows the luma plane, whose height is aligned to 32 lines (VENUS)
++    ptrdiff_t luma = (ptrdiff_t)b->stride * MP_ALIGN_UP(b->h, 32);
++    b->desc = (AVDRMFrameDescriptor){
++        .nb_objects = 1,
++        .objects = {{ .fd = fd, .size = bytes > 0 ? bytes : 0 }},
++        .nb_layers = 1,
++        .layers = {{
++            .format = DRM_FORMAT_NV12_,
++            .nb_planes = 2,
++            .planes = {
++                { .object_index = 0, .offset = 0, .pitch = b->stride },
++                { .object_index = 0, .offset = luma, .pitch = b->stride },
++            },
++        }},
++    };
++    // gralloc's metadata, if it has the layout known here
++    if (b->handle->num_fds >= 2) {
++        int mfd = b->handle->data[1];
++        off_t msize = lseek(mfd, 0, SEEK_END);
++        void *m = msize >= QTI_META_SIZE_MIN ?
++                  mmap(NULL, msize, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0) : MAP_FAILED;
++        if (m != MAP_FAILED) {
++            if (strncmp((char *)m + QTI_META_NAME, HYBRIS_BUFFER_NAME, sizeof(HYBRIS_BUFFER_NAME)) == 0) {
++                b->meta = m;
++                b->meta_size = msize;
++            } else {
++                munmap(m, msize);
++            }
++        }
++    }
++    AVBufferRef *ref = av_buffer_create((uint8_t *)b, sizeof(*b), buf_free, NULL, 0);
++    if (!ref)
++        buf_free(NULL, (uint8_t *)b);
++    return ref;
++}
++
++// mpv's decoder asks the device type's functions to fill in a frame pool: ours is gralloc buffers.
++static void refine_hwframes(AVBufferRef *hw_frames_ctx)
++{
++    AVHWFramesContext *fctx = (void *)hw_frames_ctx->data;
++    if (!hy_available() || fctx->format != AV_PIX_FMT_DRM_PRIME || fctx->pool)
++        return;
++    fctx->pool = av_buffer_pool_init2(sizeof(struct hybris_buf), fctx, buf_alloc, NULL);
++}
++
++const struct hwcontext_fns hwcontext_fns_hybris = {
++    .av_hwdevice_type = AV_HWDEVICE_TYPE_DRM,
++    .refine_hwframes = refine_hwframes,
++};
++
++struct priv_owner {
++    struct mp_hwdec_ctx hwctx;
++};
++
++static int init(struct ra_hwdec *hw)
++{
++    struct priv_owner *p = hw->priv;
++
++    if (!ra_is_gl(hw->ra_ctx->ra) || !hy_available() || !hy.GetCurrentContext())
++        return -1;
++    const char *exts = hy.QueryString(hy.GetCurrentDisplay(), EGL_EXTENSIONS_);
++    if (!gl_check_extension(exts, "EGL_ANDROID_image_native_buffer"))
++        return -1;
++
++    static const char *es2_exts[] = {"GL_OES_EGL_image_external", 0};
++    static const char *es3_exts[] = {"GL_OES_EGL_image_external_essl3", 0};
++    GL *gl = ra_gl_get(hw->ra_ctx->ra);
++    if (gl_check_extension(gl->extensions, es3_exts[0]))
++        hw->glsl_extensions = es3_exts;
++    else if (gl_check_extension(gl->extensions, es2_exts[0]))
++        hw->glsl_extensions = es2_exts;
++    else
++        return -1;
++
++    // A DRM device context only names the frames' type: nothing here talks to a DRM device.
++    AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
++    if (!ref)
++        return -1;
++    ((AVDRMDeviceContext *)((AVHWDeviceContext *)ref->data)->hwctx)->fd = -1;
++    if (av_hwdevice_ctx_init(ref) < 0) {
++        av_buffer_unref(&ref);
++        return -1;
++    }
++
++    p->hwctx = (struct mp_hwdec_ctx) {
++        .driver_name = hw->driver->name,
++        .av_device_ref = ref,
++        .hw_imgfmt = IMGFMT_DRMPRIME,
++    };
++    hwdec_devices_add(hw->devs, &p->hwctx);
++    MP_VERBOSE(hw, "gralloc buffers through libhybris, sampled as external textures\n");
++    return 0;
++}
++
++static void uninit(struct ra_hwdec *hw)
++{
++    struct priv_owner *p = hw->priv;
++    hwdec_devices_remove(hw->devs, &p->hwctx);
++    av_buffer_unref(&p->hwctx.av_device_ref);
++}
++
++struct priv {
++    GLuint gl_texture;
++};
++
++static int mapper_init(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++    GL *gl = ra_gl_get(mapper->ra);
++
++    // the GPU samples the buffers as full-range RGB (the matrix and range from the metadata), in the
++    // stream's own primaries and transfer
++    mapper->dst_params = mapper->src_params;
++    mapper->dst_params.imgfmt = IMGFMT_RGB0;
++    mapper->dst_params.hw_subfmt = 0;
++    mapper->dst_params.repr.sys = PL_COLOR_SYSTEM_RGB;
++    mapper->dst_params.repr.levels = PL_COLOR_LEVELS_FULL;
++
++    gl->GenTextures(1, &p->gl_texture);
++    gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, p->gl_texture);
++    gl->TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    gl->TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    gl->TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    gl->TexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++
++    struct ra_tex_params params = {
++        .dimensions = 2,
++        .w = mapper->src_params.w,
++        .h = mapper->src_params.h,
++        .d = 1,
++        .format = ra_find_unorm_format(mapper->ra, 1, 4),
++        .render_src = true,
++        .src_linear = true,
++        .external_oes = true,
++    };
++    if (!params.format || params.format->ctype != RA_CTYPE_UNORM)
++        return -1;
++    mapper->tex[0] = ra_create_wrapped_tex(mapper->ra, &params, p->gl_texture);
++    return mapper->tex[0] ? 0 : -1;
++}
++
++static void mapper_uninit(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++    GL *gl = ra_gl_get(mapper->ra);
++    ra_tex_free(mapper->ra, &mapper->tex[0]);
++    gl->DeleteTextures(1, &p->gl_texture);
++    p->gl_texture = 0;
++}
++
++// The frame's colour space for Qualcomm's metadata: H.273 code points (ColorPrimaries,
++// ColorRange, GammaTransfer, MatrixCoEfficients in color_metadata.h), packed in one value.
++static uint32_t qti_csp(const struct mp_image_params *p)
++{
++    int prim = 1, matrix = 1;                               // BT.709
++    switch (p->color.primaries) {
++    case PL_COLOR_PRIM_BT_601_525:  prim = 6; break;
++    case PL_COLOR_PRIM_BT_601_625:  prim = 5; break;
++    case PL_COLOR_PRIM_BT_2020:     prim = 9; break;
++    default: break;
++    }
++    switch (p->repr.sys) {
++    case PL_COLOR_SYSTEM_BT_601:    matrix = 6; break;
++    case PL_COLOR_SYSTEM_BT_2020_NC: matrix = 9; break;
++    case PL_COLOR_SYSTEM_BT_2020_C: matrix = 10; break;
++    default: break;
++    }
++    int range = p->repr.levels == PL_COLOR_LEVELS_FULL ? 1 : 0;
++    // the transfer is left as BT.709 (1): the GPU only converts the matrix, mpv handles the rest
++    return 0x80000000u | prim << 16 | matrix << 8 | range;
++}
++
++static void write_csp(struct hybris_buf *b, uint32_t csp)
++{
++    int32_t color[4] = { (csp >> 16) & 0xff, csp & 0xff, 1, (csp >> 8) & 0xff };
++    int32_t op;
++    memcpy(b->meta + QTI_META_COLOR, color, sizeof(color));
++    b->meta[QTI_META_STD_SET + QTI_STD_DATASPACE] = 1;
++    memcpy(&op, b->meta + QTI_META_OPERATION, sizeof(op));
++    op |= QTI_OP_COLOR_METADATA;
++    memcpy(b->meta + QTI_META_OPERATION, &op, sizeof(op));
++    b->csp = csp;
++}
++
++static int mapper_map(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++    GL *gl = ra_gl_get(mapper->ra);
++
++    // only frames from our pool carry a gralloc buffer
++    struct hybris_buf *b = (struct hybris_buf *)mapper->src->planes[0];
++    if (!b || b->magic != HYBRIS_BUF_MAGIC) {
++        MP_ERR(mapper, "frame not from the gralloc pool\n");
++        return -1;
++    }
++
++    // the colour space goes into the metadata before the GPU imports the buffer; if it changes,
++    // the buffer is imported again
++    uint32_t csp = qti_csp(&mapper->src_params);
++    if (b->meta && b->csp != csp) {
++        release_image(b);
++        write_csp(b, csp);
++    }
++
++    if (!b->image) {
++        const struct native_handle *h = b->handle;
++        int *ints = (int *)h->data + h->num_fds;
++        // libhybris takes the descriptors it is given and closes them with the buffer: give it
++        // copies, the decoder keeps using the originals
++        int fds[8];
++        if (h->num_fds > MP_ARRAY_SIZE(fds))
++            return -1;
++        for (int n = 0; n < h->num_fds; n++)
++            fds[n] = fcntl(h->data[n], F_DUPFD_CLOEXEC, 0);
++        if (!hy.CreateRemoteBuffer(b->w, b->h, GRALLOC_USAGE, GRALLOC_FORMAT_NV12_VENUS, b->stride,
++                                   h->num_ints, ints, h->num_fds, fds, &b->client) || !b->client)
++        {
++            for (int n = 0; n < h->num_fds; n++)
++                if (fds[n] >= 0)
++                    close(fds[n]);
++            b->client = NULL;
++            MP_ERR(mapper, "eglHybrisCreateRemoteBuffer failed\n");
++            return -1;
++        }
++        static const int attribs[] = {EGL_IMAGE_PRESERVED_KHR_, EGL_TRUE_, EGL_NONE_};
++        b->dpy = hy.GetCurrentDisplay();
++        b->image = hy.CreateImageKHR(b->dpy, NULL, EGL_NATIVE_BUFFER_ANDROID_, b->client, attribs);
++        if (!b->image) {
++            MP_ERR(mapper, "eglCreateImageKHR failed\n");
++            return -1;
++        }
++    }
++
++    gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, p->gl_texture);
++    hy.EGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, b->image);
++    gl->BindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
++    return 0;
++}
++
++static void mapper_unmap(struct ra_hwdec_mapper *mapper)
++{
++    // the EGLImage stays with its buffer, for the next time the decoder fills it
++}
++
++const struct ra_hwdec_driver ra_hwdec_hybris = {
++    .name = "hybris",
++    .priv_size = sizeof(struct priv_owner),
++    .imgfmts = {IMGFMT_DRMPRIME, 0},
++    .device_type = AV_HWDEVICE_TYPE_DRM,
++    .init = init,
++    .uninit = uninit,
++    .mapper = &(const struct ra_hwdec_mapper_driver){
++        .priv_size = sizeof(struct priv),
++        .init = mapper_init,
++        .uninit = mapper_uninit,
++        .map = mapper_map,
++        .unmap = mapper_unmap,
++    },
++};

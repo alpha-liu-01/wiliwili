@@ -1,0 +1,133 @@
+From 0d2f3ca5ac1714b064a91efd4abb20cb02f99de2 Mon Sep 17 00:00:00 2001
+From: wiliwili Ubuntu Touch <noreply@localhost>
+Date: Sat, 5 Dec 2026 13:33:30 -0500
+Subject: [PATCH 2/6] avcodec/v4l2_m2m_dec: add an AV1 decoder
+
+Stateful V4L2 AV1 decoders exist: Qualcomm's msm_vidc (Android vendor
+kernels, e.g. Snapdragon 8 Elite) takes AV1 under the fourcc 'AV10',
+upstream Linux defines V4L2_PIX_FMT_AV1 as 'AV01'. Both are in the
+format table; the coded format is now chosen from the driver's own list
+among all fourccs of the codec, so either one is found.
+---
+ configure                 |  1 +
+ libavcodec/allcodecs.c    |  1 +
+ libavcodec/v4l2_context.c |  6 ++++--
+ libavcodec/v4l2_fmt.c     | 18 ++++++++++++++++++
+ libavcodec/v4l2_fmt.h     |  2 ++
+ libavcodec/v4l2_m2m_dec.c |  1 +
+ 6 files changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/configure b/configure
+index e93b8b9..664b9fc 100755
+--- a/configure
++++ b/configure
+@@ -3701,6 +3701,7 @@ vp9_vaapi_encoder_select="vaapi_encode"
+ vp9_qsv_encoder_deps="libmfx MFX_CODEC_VP9"
+ vp9_qsv_encoder_select="qsvenc"
+ vp9_v4l2m2m_decoder_deps="v4l2_m2m vp9_v4l2_m2m"
++av1_v4l2m2m_decoder_deps="v4l2_m2m"
+ amf_capture_filter_deps="amf"
+ vvc_qsv_decoder_select="vvc_mp4toannexb_bsf qsvdec"
+ 
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index b12dcc4..d5f3bdd 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -863,6 +863,7 @@ extern const FFCodec ff_av1_mediacodec_decoder;
+ extern const FFCodec ff_av1_mediacodec_encoder;
+ extern const FFCodec ff_av1_nvenc_encoder;
+ extern const FFCodec ff_av1_qsv_decoder;
++extern const FFCodec ff_av1_v4l2m2m_decoder;
+ extern const FFCodec ff_av1_qsv_encoder;
+ extern const FFCodec ff_av1_amf_encoder;
+ extern const FFCodec ff_av1_amf_decoder;
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 082f503..3b17560 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -529,7 +529,7 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
+     if (!v4l2_fmt)
+         return AVERROR(EINVAL);
+ 
+-    /* check if the driver supports this format */
++    /* check if the driver supports this format, under any of the codec's fourccs */
+     memset(&fdesc, 0, sizeof(fdesc));
+     fdesc.type = ctx->type;
+ 
+@@ -538,8 +538,10 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
+         if (ret)
+             return AVERROR(EINVAL);
+ 
+-        if (fdesc.pixelformat == v4l2_fmt)
++        if (ff_v4l2_format_is_coded(fdesc.pixelformat, ctx->av_codec_id)) {
++            v4l2_fmt = fdesc.pixelformat;
+             break;
++        }
+ 
+         fdesc.index++;
+     }
+diff --git a/libavcodec/v4l2_fmt.c b/libavcodec/v4l2_fmt.c
+index 6df47e3..8512173 100644
+--- a/libavcodec/v4l2_fmt.c
++++ b/libavcodec/v4l2_fmt.c
+@@ -26,6 +26,10 @@
+ #include "v4l2_fmt.h"
+ 
+ #define V4L2_FMT(x) V4L2_PIX_FMT_##x
++
++/* Qualcomm's msm_vidc (Android vendor kernels) names stateful AV1 'AV10'; upstream Linux uses
++ * V4L2_PIX_FMT_AV1 ('AV01'). Both are listed: the driver's own list decides which one is used. */
++#define V4L2_PIX_FMT_AV1_QCOM v4l2_fourcc('A', 'V', '1', '0')
+ #define AV_CODEC(x) AV_CODEC_ID_##x
+ #define AV_FMT(x)   AV_PIX_FMT_##x
+ 
+@@ -107,6 +111,10 @@ static const struct fmt_conversion {
+ #ifdef V4L2_PIX_FMT_VC1_ANNEX_G
+     { AV_FMT(NONE),        AV_CODEC(VC1),         V4L2_FMT(VC1_ANNEX_G) },
+ #endif
++#ifdef V4L2_PIX_FMT_AV1
++    { AV_FMT(NONE),        AV_CODEC(AV1),         V4L2_FMT(AV1) },
++#endif
++    { AV_FMT(NONE),        AV_CODEC(AV1),         V4L2_FMT(AV1_QCOM) },
+ };
+ 
+ uint32_t ff_v4l2_format_avcodec_to_v4l2(enum AVCodecID avcodec)
+@@ -119,6 +127,16 @@ uint32_t ff_v4l2_format_avcodec_to_v4l2(enum AVCodecID avcodec)
+     return 0;
+ }
+ 
++int ff_v4l2_format_is_coded(uint32_t v4l2_fmt, enum AVCodecID avcodec)
++{
++    int i;
++    for (i = 0; i < FF_ARRAY_ELEMS(fmt_map); i++) {
++        if (fmt_map[i].avcodec == avcodec && fmt_map[i].v4l2_fmt == v4l2_fmt)
++            return 1;
++    }
++    return 0;
++}
++
+ uint32_t ff_v4l2_format_avfmt_to_v4l2(enum AVPixelFormat avfmt)
+ {
+     int i;
+diff --git a/libavcodec/v4l2_fmt.h b/libavcodec/v4l2_fmt.h
+index 577e03a..b1f5930 100644
+--- a/libavcodec/v4l2_fmt.h
++++ b/libavcodec/v4l2_fmt.h
+@@ -30,6 +30,8 @@
+ 
+ enum AVPixelFormat ff_v4l2_format_v4l2_to_avfmt(uint32_t v4l2_fmt, enum AVCodecID avcodec);
+ uint32_t ff_v4l2_format_avcodec_to_v4l2(enum AVCodecID avcodec);
++/* Whether a V4L2 coded format carries the codec (a codec may have more than one fourcc). */
++int ff_v4l2_format_is_coded(uint32_t v4l2_fmt, enum AVCodecID avcodec);
+ uint32_t ff_v4l2_format_avfmt_to_v4l2(enum AVPixelFormat avfmt);
+ 
+ #endif /* AVCODEC_V4L2_FMT_H*/
+diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+index ba1fe76..649037e 100644
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -266,3 +266,4 @@ M2MDEC(h263,  "H.263", AV_CODEC_ID_H263,       NULL);
+ M2MDEC(vc1 ,  "VC1",   AV_CODEC_ID_VC1,        NULL);
+ M2MDEC(vp8,   "VP8",   AV_CODEC_ID_VP8,        NULL);
+ M2MDEC(vp9,   "VP9",   AV_CODEC_ID_VP9,        NULL);
++M2MDEC(av1,   "AV1",   AV_CODEC_ID_AV1,        NULL);

@@ -1,0 +1,11 @@
+# The phone's libpulse (UBports' PulseAudio 16.1), for building mpv: headers from libpulse-dev, unpacked
+# in the image (installing it pulls GLib's development packages).
+prefix=/usr
+libdir=${prefix}/lib/aarch64-linux-gnu
+includedir=${prefix}/include
+
+Name: libpulse
+Description: PulseAudio Client Interface
+Version: 16.1
+Libs: -L${libdir} -lpulse
+Cflags: -I${includedir} -D_REENTRANT

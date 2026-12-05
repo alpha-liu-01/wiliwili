@@ -1,0 +1,12 @@
+# The phone's libass (Ubuntu's libass9), for building mpv: headers from libass-dev, unpacked in the image
+# (installing libass-dev pulls GLib's development packages, which want an arm64 Python). Its own .pc
+# lists freetype, fribidi, harfbuzz and fontconfig privately; none is needed to link against it.
+prefix=/usr
+libdir=${prefix}/lib/aarch64-linux-gnu
+includedir=${prefix}/include
+
+Name: libass
+Description: LibASS is an SSA/ASS subtitles rendering library
+Version: 0.17.1
+Libs: -L${libdir} -lass
+Cflags: -I${includedir}

@@ -25,8 +25,9 @@ UTDeck's docs); the build scripts are in `scripts/ubuntu-touch/`. The plan: [roa
 2. **Hardware video decoding.** The phone's video decoder is reachable: `/dev/video32` and `/dev/video33`
    are Qualcomm's `msm_vidc` V4L2 devices, and the `phablet` user can open them (checked 2026-12-04). The
    likely route is mpv's `v4l2m2m-copy` decoding through FFmpeg. The phone's FFmpeg 6.1 (`libavcodec.so.60`)
-   has the `h264_v4l2m2m`, `hevc_v4l2m2m` and `vp9_v4l2m2m` decoders, but **no AV1 one** (checked
-   2026-12-04). So wiliwili should prefer H.264 or H.265 streams when hardware decoding is on.
+   has the `h264_v4l2m2m`, `hevc_v4l2m2m` and `vp9_v4l2m2m` decoders, but no AV1 one (checked
+   2026-12-04). Update 2026-12-05: the decoder itself does AV1, and FFmpeg's wrappers fail on this
+   driver (no `MMAP`); see [roadmap.md](roadmap.md), phase 3.
 3. **Video tests**, each with software and hardware decoding:
 
    | Stream | Measure |

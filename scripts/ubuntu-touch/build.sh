@@ -10,17 +10,23 @@
 # libhybris route is worked out. Both draw with OpenGL ES 3, what the phone's own driver offers through
 # libhybris.
 #
+# mpv, FFmpeg and libplacebo are our own builds (build_media.sh, run first; it rebuilds only when
+# something changed): FFmpeg with V4L2 decoding for the phone's hardware decoder.
+#
 # The other options follow wiliwili's flatpak recipe (.flatpak-manifest.yml): the desktop platform, the
-# system's curl. lib/ gets only the libraries the phone does not have (phone-libs.txt, from
-# phone-libs.sh), found by following the program's library needs; the program finds them through its
-# RUNPATH ($ORIGIN/../lib). Nothing that talks to the GPU is bundled. wiliwili reads resources/ from the
-# current folder, so run.sh starts it from its own folder.
+# system's curl. lib/ gets our media libraries, and of the rest only what the phone does not have
+# (phone-libs.txt, from phone-libs.sh), found by following the program's library needs; the program
+# finds them through its RUNPATH ($ORIGIN/../lib). Nothing that talks to the GPU is bundled. wiliwili
+# reads resources/ from the current folder, so run.sh starts it from its own folder.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(cd "$HERE/../.." && pwd)
 TYPE=${1:-release}
 BACKEND=${2:-sdl2}
-case "$TYPE" in release) BUILD_TYPE=Release ;; debug) BUILD_TYPE=RelWithDebInfo ;;
+# Release builds get NDEBUG: borealis' desktop toolchain sets its own release flags (-O3 -Wall) and
+# takes CXXFLAGS from the environment, so CMake's -DNDEBUG is lost otherwise; wiliwili then behaves as a
+# debug build (for one, not fullscreen by default).
+case "$TYPE" in release) BUILD_TYPE=Release; CXXFLAGS=-DNDEBUG ;; debug) BUILD_TYPE=RelWithDebInfo; CXXFLAGS= ;;
     *) echo "type: release or debug" >&2; exit 2 ;; esac
 case "$BACKEND" in
     sdl2) BACKEND_OPTS="-DUSE_SDL2=ON -DUSE_SYSTEM_SDL2=ON" ;;
@@ -34,16 +40,27 @@ IMAGE=wiliwili-ut-cross
 if git -C "$SRC" submodule status --recursive | grep -q '^-'; then
     echo "submodules missing: git submodule update --init --recursive" >&2; exit 1
 fi
+# borealis changes not upstream yet (patches/borealis/): applied to the submodule's working tree if not
+# there already.
+for p in "$HERE"/patches/borealis/*.patch; do
+    [ -e "$p" ] || continue
+    if ! git -C "$SRC/library/borealis" apply --reverse --check "$p" 2> /dev/null; then
+        git -C "$SRC/library/borealis" apply "$p" || { echo "cannot apply $(basename "$p")" >&2; exit 1; }
+        echo "applied to borealis: $(basename "$p")"
+    fi
+done
+"$HERE/build_media.sh"
 docker build -q -t "$IMAGE" "$HERE" > /dev/null
 mkdir -p "$OBJ"
 rm -rf "$OUT"; mkdir -p "$OUT/bin" "$OUT/lib"
 
-docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e BUILD_TYPE="$BUILD_TYPE" -e TYPE="$TYPE" \
-    -v "$SRC":/src:ro -v "$OBJ":/obj -v "$OUT":/out "$IMAGE" sh -euc '
+docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e BUILD_TYPE="$BUILD_TYPE" -e TYPE="$TYPE" -e CXXFLAGS="$CXXFLAGS" \
+    -v "$SRC":/src:ro -v "$OBJ":/obj -v "$OUT":/out -v "$SRC/build-ut/media":/ut-media:ro "$IMAGE" sh -euc '
     git config --global --add safe.directory "*"
     cmake -S /src -B /obj -G Ninja -DCMAKE_TOOLCHAIN_FILE=/src/scripts/ubuntu-touch/cross-aarch64.cmake \
         -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DPLATFORM_DESKTOP=ON -DUSE_GLES3=ON '"$BACKEND_OPTS"' \
         -DUSE_SYSTEM_CURL=ON -DBRLS_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=16 \
+        -DMPV_INCLUDE_DIR=/ut-media/include -DMPV_LIBRARY_mpv=/ut-media/lib/libmpv.so -DMPV_HWDEC_DEFAULT=drm,v4l2m2m-copy \
         > /obj/configure.log 2>&1 || { tail -40 /obj/configure.log >&2; exit 1; }
     ninja -C /obj wiliwili > /obj/build.log 2>&1 || { tail -40 /obj/build.log >&2; exit 1; }
     if [ "$TYPE" = release ]; then
@@ -55,9 +72,10 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e BUILD_TYPE="$BUILD_TYPE" 
     # Ninja runs the link in.
     patchelf --set-rpath "\$ORIGIN/../lib" /out/bin/wiliwili
     cp -a /src/resources /out/
-    # The libraries the program needs, followed through their own needs, that the phone does not have.
+    # The libraries the program needs, followed through their own needs: our media libraries always,
+    # the others when the phone does not have them.
     need() { aarch64-linux-gnu-readelf -d "$1" 2>/dev/null | sed -n "s/.*(NEEDED).*\[\(.*\)\]/\1/p"; }
-    find_lib() { for d in /usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib; do
+    find_lib() { for d in /ut-media/lib /usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/aarch64-linux-gnu/lib; do
         [ -e "$d/$1" ] && { echo "$d/$1"; return; }; done; }
     todo=$(need /out/bin/wiliwili) seen=
     : > /out/lib/BUNDLED
@@ -66,8 +84,8 @@ docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e BUILD_TYPE="$BUILD_TYPE" 
         for so in $todo; do
             case " $seen " in *" $so "*) continue ;; esac
             seen="$seen $so"
-            grep -qxF "$so" /src/scripts/ubuntu-touch/phone-libs.txt && continue
             f=$(find_lib "$so")
+            case "$f" in /ut-media/*) ;; *) grep -qxF "$so" /src/scripts/ubuntu-touch/phone-libs.txt && continue ;; esac
             [ -n "$f" ] || { echo "missing in the image and on the phone: $so" >&2; continue; }
             cp -L "$f" /out/lib/ && echo "$so" >> /out/lib/BUNDLED
             next="$next $(need "$f")"

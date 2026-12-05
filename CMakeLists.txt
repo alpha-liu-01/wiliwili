@@ -61,6 +61,14 @@ if (MPV_NO_FB)
     list(APPEND APP_PLATFORM_OPTION -DMPV_NO_FB)
 endif()
 
+# Hardware decoding on by default, with this mpv hwdec method (e.g. v4l2m2m-copy), for builds that know
+# their platform's decoder. Empty: hardware decoding off by default, the platform's usual method.
+set(MPV_HWDEC_DEFAULT "" CACHE STRING "mpv hwdec method to enable by default")
+if (MPV_HWDEC_DEFAULT)
+    set(_MPV_HWDEC_DEFAULT "\"${MPV_HWDEC_DEFAULT}\"")
+    list(APPEND APP_PLATFORM_OPTION -DMPV_HWDEC_DEFAULT=${_MPV_HWDEC_DEFAULT})
+endif ()
+
 # Bundle mpv.dll into wiliwili.exe (Windows only)
 cmake_dependent_option(MPV_BUNDLE_DLL "Bundle mpv.dll" OFF "USE_LIBROMFS;WIN32" OFF)
 if (MPV_BUNDLE_DLL)

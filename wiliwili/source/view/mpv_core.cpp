@@ -1254,7 +1254,13 @@ void MPVCore::setMirror(bool value) {
 void MPVCore::setHwdecCopyMode(bool value) {
     // 如果正在使用硬解，那么将硬解更新为 auto-copy，避免直接硬解因为不经过 cpu 处理导致镜像翻转、滤镜无效
     if (MPVCore::HARDWARE_DEC) {
-        std::string hwdec = value ? "auto-copy" : MPVCore::PLAYER_HWDEC_METHOD;
+        // 方法列表中已有 copy 方式（如 "drm,v4l2m2m-copy"）时只用这些 (the list's -copy methods
+        // already go through the CPU; otherwise auto-copy)
+        std::string copyMethods;
+        for (auto& m : pystring::split(MPVCore::PLAYER_HWDEC_METHOD, ",")) {
+            if (pystring::endswith(m, "-copy")) copyMethods += (copyMethods.empty() ? "" : ",") + m;
+        }
+        std::string hwdec = !value ? MPVCore::PLAYER_HWDEC_METHOD : copyMethods.empty() ? "auto-copy" : copyMethods;
         command_async("set", "hwdec", hwdec);
         brls::Logger::info("MPV hardware decode: {}", hwdec);
     }

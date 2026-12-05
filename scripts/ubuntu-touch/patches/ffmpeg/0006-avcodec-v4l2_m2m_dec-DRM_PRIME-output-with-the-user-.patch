@@ -1,0 +1,284 @@
+From 8800eb204f8b2e1a39ec97119cc19e21849eb9bc Mon Sep 17 00:00:00 2001
+From: wiliwili Ubuntu Touch <noreply@localhost>
+Date: Sat, 5 Dec 2026 15:21:50 -0500
+Subject: [PATCH 6/6] avcodec/v4l2_m2m_dec: DRM_PRIME output with the user's
+ frame pool
+
+The decoders can now return DRM_PRIME frames without copying, with the
+capture buffers backed by a pool the user supplies: they offer a
+hw config with AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX (DRM device
+type), and when get_format() picks AV_PIX_FMT_DRM_PRIME with a
+hw_frames_ctx set, each capture buffer takes one frame of that pool
+and queues its dma-bufs (one object per plane) as V4L2_MEMORY_DMABUF.
+Decoded frames carry the pool frame's descriptor and hold the V4L2
+buffer until released, as software frames do.
+
+This lets a user allocate the decoder's output memory the way its
+display path needs it: e.g. Android gralloc buffers on libhybris
+systems, whose EGL imports gralloc buffers but not plain dma-bufs.
+
+Otherwise (no pool, or a software format picked) nothing changes.
+---
+ libavcodec/v4l2_buffers.c | 86 +++++++++++++++++++++++++++++++++++----
+ libavcodec/v4l2_buffers.h |  3 ++
+ libavcodec/v4l2_context.c |  3 ++
+ libavcodec/v4l2_m2m.h     |  4 ++
+ libavcodec/v4l2_m2m_dec.c | 33 +++++++++++++++
+ 5 files changed, 122 insertions(+), 7 deletions(-)
+
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index ec9ac59..13d826d 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -34,6 +34,10 @@
+ #endif
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/attributes.h"
++#include "libavutil/hwcontext.h"
++#if CONFIG_LIBDRM
++#include "libavutil/hwcontext_drm.h"
++#endif
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/refstruct.h"
+ #include "v4l2_context.h"
+@@ -490,6 +494,26 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+     return v4l2_buffer_swframe_to_buf(frame, out);
+ }
+ 
++#if CONFIG_LIBDRM
++/* A DRM_PRIME frame with the pool frame's descriptor, holding the V4L2 buffer until it is released. */
++static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
++{
++    int ret;
++
++    frame->format = AV_PIX_FMT_DRM_PRIME;
++    frame->buf[0] = av_buffer_create(avbuf->hw_frame->data[0], sizeof(AVDRMFrameDescriptor),
++                                     v4l2_free_buffer, avbuf, AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[0])
++        return AVERROR(ENOMEM);
++    ret = v4l2_buf_increase_ref(avbuf);
++    if (ret)
++        return ret;
++    frame->data[0] = avbuf->hw_frame->data[0];
++    frame->hw_frames_ctx = av_buffer_ref(avbuf->hw_frame->hw_frames_ctx);
++    return frame->hw_frames_ctx ? 0 : AVERROR(ENOMEM);
++}
++#endif
++
+ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+ {
+     int ret;
+@@ -497,6 +521,11 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+     av_frame_unref(frame);
+ 
+     /* 1. get references to the actual data */
++#if CONFIG_LIBDRM
++    if (avbuf->hw_frame)
++        ret = v4l2_buffer_buf_to_drmframe(frame, avbuf);
++    else
++#endif
+     ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
+     if (ret)
+         return ret;
+@@ -578,6 +607,17 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
+     for (i = 0; i < VIDEO_MAX_PLANES; i++)
+         avbuf->plane_info[i].dmabuf_fd = -1;
+ 
++#if CONFIG_LIBDRM
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && buf_to_m2mctx(avbuf)->use_hw_frames) {
++        avbuf->hw_frame = av_frame_alloc();
++        if (!avbuf->hw_frame)
++            return AVERROR(ENOMEM);
++        ret = av_hwframe_get_buffer(buf_to_m2mctx(avbuf)->avctx->hw_frames_ctx, avbuf->hw_frame, 0);
++        if (ret < 0)
++            return ret;
++    }
++#endif
++
+     if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+         avbuf->buf.length = VIDEO_MAX_PLANES;
+         avbuf->buf.m.planes = avbuf->planes;
+@@ -603,6 +643,30 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
+             ctx->format.fmt.pix_mp.plane_fmt[i].bytesperline :
+             ctx->format.fmt.pix.bytesperline;
+ 
++#if CONFIG_LIBDRM
++        if (ctx->memory == V4L2_MEMORY_DMABUF && avbuf->hw_frame) {
++            /* the user's memory: the pool frame's objects, one per plane, not mapped */
++            const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)avbuf->hw_frame->data[0];
++            size_t size = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++                          ctx->format.fmt.pix_mp.plane_fmt[i].sizeimage :
++                          ctx->format.fmt.pix.sizeimage;
++
++            if (i >= desc->nb_objects || desc->objects[i].size < size) {
++                av_log(logger(avbuf), AV_LOG_ERROR, "%s: the pool's frames do not fit plane %d "
++                       "(%zu bytes needed)\n", ctx->name, i, size);
++                return AVERROR(EINVAL);
++            }
++            avbuf->plane_info[i].length = desc->objects[i].size;
++            if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
++                avbuf->planes[i].m.fd = desc->objects[i].fd;
++                avbuf->planes[i].length = desc->objects[i].size;
++            } else {
++                avbuf->buf.m.fd = desc->objects[i].fd;
++                avbuf->buf.length = desc->objects[i].size;
++            }
++            continue;
++        }
++#endif
+         if (ctx->memory == V4L2_MEMORY_DMABUF) {
+ #if HAVE_LINUX_DMA_HEAP_H
+             /* our own memory: one dma-buf per plane, as large as the format's plane */
+@@ -683,14 +747,19 @@ int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf)
+                 v4l2_dmabuf_sync(avbuf, i, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+             avbuf->cpu_reading = 0;
+         }
+-        if (V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type)) {
+-            for (i = 0; i < avbuf->num_planes; i++) {
+-                avbuf->planes[i].m.fd = avbuf->plane_info[i].dmabuf_fd;
++        for (i = 0; i < avbuf->num_planes; i++) {
++            int fd = avbuf->plane_info[i].dmabuf_fd;
++#if CONFIG_LIBDRM
++            if (avbuf->hw_frame)
++                fd = ((const AVDRMFrameDescriptor *)avbuf->hw_frame->data[0])->objects[i].fd;
++#endif
++            if (V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type)) {
++                avbuf->planes[i].m.fd = fd;
+                 avbuf->planes[i].length = avbuf->plane_info[i].length;
++            } else {
++                avbuf->buf.m.fd = fd;
++                avbuf->buf.length = avbuf->plane_info[i].length;
+             }
+-        } else {
+-            avbuf->buf.m.fd = avbuf->plane_info[0].dmabuf_fd;
+-            avbuf->buf.length = avbuf->plane_info[0].length;
+         }
+     }
+ 
+@@ -709,7 +778,7 @@ void ff_v4l2_buffer_begin_cpu_read(V4L2Buffer* avbuf)
+ {
+     int i;
+ 
+-    if (avbuf->buf.memory != V4L2_MEMORY_DMABUF || avbuf->cpu_reading)
++    if (avbuf->buf.memory != V4L2_MEMORY_DMABUF || avbuf->cpu_reading || avbuf->hw_frame)
+         return;
+     for (i = 0; i < avbuf->num_planes; i++)
+         v4l2_dmabuf_sync(avbuf, i, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+@@ -720,6 +789,9 @@ void ff_v4l2_buffer_free(V4L2Buffer* avbuf)
+ {
+     int i;
+ 
++    /* the pool's dma-bufs go back with their frame, unmapped and not closed here */
++    av_frame_free(&avbuf->hw_frame);
++
+     for (i = 0; i < VIDEO_MAX_PLANES; i++) {
+         struct V4L2Plane_info *p = &avbuf->plane_info[i];
+ 
+diff --git a/libavcodec/v4l2_buffers.h b/libavcodec/v4l2_buffers.h
+index 4db5b9a..3e08a85 100644
+--- a/libavcodec/v4l2_buffers.h
++++ b/libavcodec/v4l2_buffers.h
+@@ -71,6 +71,9 @@ typedef struct V4L2Buffer {
+     /* with V4L2_MEMORY_DMABUF: the CPU has started reading the dma-bufs (DMA_BUF_IOCTL_SYNC) */
+     int cpu_reading;
+ 
++    /* with the user's DRM_PRIME pool: the frame whose dma-bufs back this buffer (held for its life) */
++    AVFrame *hw_frame;
++
+ } V4L2Buffer;
+ 
+ /**
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 3029050..7d6a224 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -752,6 +752,9 @@ int ff_v4l2_context_init(V4L2Context* ctx)
+ 
+     if (!ctx->memory)
+         ctx->memory = V4L2_MEMORY_MMAP;
++    /* the user's pool provides dma-bufs */
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && s->use_hw_frames)
++        ctx->memory = V4L2_MEMORY_DMABUF;
+     wanted = ctx->num_buffers;
+ 
+ retry:
+diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
+index 4ba33dc..6d6eae2 100644
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -56,6 +56,10 @@ typedef struct V4L2m2mContext {
+ 
+     /* null frame/packet received */
+     int draining;
++
++    /* the capture buffers come from the user's pool of DRM_PRIME frames (avctx->hw_frames_ctx), and
++     * decoded frames are returned as DRM_PRIME frames */
++    int use_hw_frames;
+     AVPacket buf_pkt;
+ 
+     /* Reference to a frame. Only used during encoding */
+diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+index 0c576d7..7aa32be 100644
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -28,6 +28,7 @@
+ #include "libavutil/opt.h"
+ #include "libavcodec/avcodec.h"
+ #include "codec_internal.h"
++#include "hwconfig.h"
+ #include "libavcodec/decode.h"
+ 
+ #include "v4l2_context.h"
+@@ -78,6 +79,20 @@ static int v4l2_try_start(AVCodecContext *avctx)
+     avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
+     capture->av_pix_fmt = avctx->pix_fmt;
+ 
++#if CONFIG_LIBDRM
++    /* 2.3 DRM_PRIME frames if the user brings a pool of them for the capture buffers (no copy),
++     * otherwise software frames */
++    if (!capture->buffers) {
++        enum AVPixelFormat fmts[] = { AV_PIX_FMT_DRM_PRIME, capture->av_pix_fmt, AV_PIX_FMT_NONE };
++
++        ret = ff_get_format(avctx, fmts);
++        s->use_hw_frames = ret == AV_PIX_FMT_DRM_PRIME && avctx->hw_frames_ctx;
++        avctx->pix_fmt = s->use_hw_frames ? AV_PIX_FMT_DRM_PRIME : capture->av_pix_fmt;
++        if (s->use_hw_frames)
++            av_log(avctx, AV_LOG_VERBOSE, "capture buffers from the user's DRM_PRIME pool\n");
++    }
++#endif
++
+     /* 3. set the crop parameters */
+     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+     selection.r.height = avctx->coded_height;
+@@ -190,6 +205,23 @@ fail:
+     return ret;
+ }
+ 
++#if CONFIG_LIBDRM
++static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
++    /* the user's pool of DRM_PRIME frames backs the capture buffers */
++    &(const AVCodecHWConfigInternal) {
++        .public = {
++            .pix_fmt     = AV_PIX_FMT_DRM_PRIME,
++            .methods     = AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX,
++            .device_type = AV_HWDEVICE_TYPE_DRM,
++        },
++        .hwaccel = NULL,
++    },
++    NULL
++};
++#else
++#define v4l2_m2m_hw_configs NULL
++#endif
++
+ static void v4l2_decode_flush(AVCodecContext *avctx)
+ {
+     V4L2m2mPriv *priv = avctx->priv_data;
+@@ -325,6 +357,7 @@ static const AVOption options[] = {
+         .flush          = v4l2_decode_flush, \
+         .close          = v4l2_decode_close, \
+         .bsfs           = bsf_name, \
++        .hw_configs     = v4l2_m2m_hw_configs, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
+         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+                           FF_CODEC_CAP_INIT_CLEANUP, \

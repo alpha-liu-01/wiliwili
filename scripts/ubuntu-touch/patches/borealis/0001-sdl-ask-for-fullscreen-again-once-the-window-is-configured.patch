@@ -1,0 +1,65 @@
+borealis (SDL backend): ask for fullscreen again once the window is configured.
+
+Some Wayland compositors (Mir, used by Ubuntu Touch's Lomiri) send their first configure without the
+fullscreen state; SDL 2.30 then drops the fullscreen the window was created with, without asking for
+it. Ask once more, once the window system has sized the window.
+
+diff --git a/library/include/borealis/platforms/sdl/sdl_video.hpp b/library/include/borealis/platforms/sdl/sdl_video.hpp
+index 86ece8ac..8c211a1d 100644
+--- a/library/include/borealis/platforms/sdl/sdl_video.hpp
++++ b/library/include/borealis/platforms/sdl/sdl_video.hpp
+@@ -46,6 +46,10 @@ class SDLVideoContext : public VideoContext
+   private:
+     SDL_Window* window     = nullptr;
+     NVGcontext* nvgContext = nullptr;
++
++    // whether fullscreen was checked once the window was configured (see beginFrame)
++    bool fullscreenChecked = false;
++    int framesBeforeCheck  = 60;
+ };
+ 
+ } // namespace brls
+diff --git a/library/lib/platforms/sdl/sdl_video.cpp b/library/lib/platforms/sdl/sdl_video.cpp
+index 61193b39..afa7d35d 100644
+--- a/library/lib/platforms/sdl/sdl_video.cpp
++++ b/library/lib/platforms/sdl/sdl_video.cpp
+@@ -58,6 +58,8 @@ namespace brls
+ {
+ 
+ static double scaleFactor = 1.0;
++// set once the window system has sized the window (its first configure, on Wayland)
++static bool windowConfigured = false;
+ 
+ static void sdlWindowFramebufferSizeCallback(SDL_Window* window, int width, int height)
+ {
+@@ -109,6 +111,10 @@ static int sdlWindowEventWatcher(void* data, SDL_Event* event)
+         SDL_Window* win = SDL_GetWindowFromID(event->window.windowID);
+         switch (event->window.event)
+         {
++            case SDL_WINDOWEVENT_SIZE_CHANGED:
++                if (win == (SDL_Window*)data)
++                    windowConfigured = true;
++                break;
+             case SDL_WINDOWEVENT_RESIZED:
+                 if (win == (SDL_Window*)data)
+                 {
+@@ -348,6 +354,19 @@ SDLVideoContext::SDLVideoContext(std::string windowTitle, uint32_t windowWidth,
+ 
+ void SDLVideoContext::beginFrame()
+ {
++    // Some Wayland compositors (Mir, used by Ubuntu Touch's Lomiri) send their first configure without
++    // the fullscreen state, and SDL then drops the fullscreen the window was created with, without
++    // asking for it. Ask once more, once the window is configured.
++    if (!this->fullscreenChecked && (windowConfigured || --this->framesBeforeCheck <= 0))
++    {
++        this->fullscreenChecked = true;
++        if (VideoContext::FULLSCREEN && !(SDL_GetWindowFlags(this->window) & SDL_WINDOW_FULLSCREEN))
++        {
++            Logger::info("sdl: the window lost its fullscreen state, asking again");
++            this->fullScreen(true);
++        }
++    }
++
+ #if defined(BOREALIS_USE_D3D11)
+     D3D11_CONTEXT->beginFrame();
+ #endif

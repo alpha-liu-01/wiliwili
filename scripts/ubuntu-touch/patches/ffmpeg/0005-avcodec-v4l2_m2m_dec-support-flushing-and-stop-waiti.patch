@@ -1,0 +1,191 @@
+From 952617304bfba4c027154e52ac7511c41cf68e71 Mon Sep 17 00:00:00 2001
+From: wiliwili Ubuntu Touch <noreply@localhost>
+Date: Sat, 5 Dec 2026 14:05:45 -0500
+Subject: [PATCH 5/6] avcodec/v4l2_m2m_dec: support flushing, and stop waiting
+ after the last frame
+
+The decoders had no flush callback, so a seek left the driver holding
+the old stream and, after the end of a stream, the decoder stuck in its
+draining state. After the driver had returned its LAST buffer, frames
+released by the user were queued again, and the next receive_frame()
+waited in poll() with no timeout for frames a stopped decoder never
+delivers (seen with Qualcomm's msm_vidc at the end of every file).
+
+- Capture dequeueing returns at once once the context is done.
+- A capture buffer released while its queue is stopped becomes
+  available again instead of being lost.
+- flush() stops both queues (the driver drops what it holds and returns
+  its buffers), marks those buffers available, clears the draining and
+  done states, and starts the capture queue again with its free buffers;
+  the output queue starts with the next packet as before. A flush with
+  the output queue stopped (nothing fed since the last flush) only
+  clears the states.
+- After a drain, flush() first sends V4L2_DEC_CMD_START, as the stateful
+  decoder interface resumes a drained decoder: msm_vidc does not resume
+  on restarted queues alone, and refuses the command once its queues are
+  stopped ("CMD_START not allowed" in the DRAIN_LAST_BUFFER state), so it
+  is sent while they still stream. msm_vidc also refuses it while the
+  drain is still under way (seen with AV1 when the user seeks right at
+  the end), so a flush first waits, up to 500 ms, for the drain's LAST
+  buffer, dropping the frames still delivered.
+---
+ libavcodec/v4l2_buffers.c |  3 ++
+ libavcodec/v4l2_context.c | 18 ++++++++++++
+ libavcodec/v4l2_context.h |  6 ++++
+ libavcodec/v4l2_m2m_dec.c | 62 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 89 insertions(+)
+
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index 4bda473..ec9ac59 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -299,6 +299,9 @@ static void v4l2_free_buffer(void *opaque, uint8_t *unused)
+             }
+             else if (avbuf->context->streamon)
+                 ff_v4l2_buffer_enqueue(avbuf);
++            else
++                /* the queue is stopped (a flush): queued again when it restarts */
++                avbuf->status = V4L2BUF_AVAILABLE;
+         }
+ 
+         av_refstruct_unref(&avbuf->context_ref);
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 1d8ebdb..3029050 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -29,6 +29,7 @@
+ #include <poll.h>
+ #include "config.h"
+ #include "libavutil/mem.h"
++#include "libavutil/time.h"
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
+ #include "v4l2_buffers.h"
+@@ -284,6 +285,10 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+     };
+     int i, ret;
+ 
++    /* the driver has returned its last frame: nothing more comes until the decoder is flushed */
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx->done)
++        return NULL;
++
+     if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && ctx->buffers) {
+         for (i = 0; i < ctx->num_buffers; i++) {
+             if (ctx->buffers[i].status == V4L2BUF_IN_DRIVER)
+@@ -631,6 +636,19 @@ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
+     return ff_v4l2_buffer_enqueue(avbuf);
+ }
+ 
++void ff_v4l2_context_finish_drain(V4L2Context* ctx, int timeout)
++{
++    int64_t end = av_gettime_relative() + (int64_t)timeout * 1000;
++
++    /* the frames still coming are dropped: their buffers stay available, to be queued again */
++    while (!ctx->done) {
++        int64_t left = (end - av_gettime_relative()) / 1000;
++        if (left <= 0)
++            break;
++        v4l2_dequeue_v4l2buf(ctx, left);
++    }
++}
++
+ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+ {
+     V4L2Buffer *avbuf;
+diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+index ba32861..7ba029d 100644
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -168,6 +168,12 @@ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt);
+  */
+ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* f, int timeout);
+ 
++/**
++ * Waits, at most timeout milliseconds, until a draining capture context has received its last
++ * buffer, dropping the frames still delivered (their buffers stay available).
++ */
++void ff_v4l2_context_finish_drain(V4L2Context* ctx, int timeout);
++
+ /**
+  * Enqueues a buffer to a V4L2Context from an AVPacket
+  *
+diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+index 382e3c6..0c576d7 100644
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -190,6 +190,67 @@ fail:
+     return ret;
+ }
+ 
++static void v4l2_decode_flush(AVCodecContext *avctx)
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    V4L2m2mContext *s = priv->context;
++    V4L2Context *const output = &s->output;
++    V4L2Context *const capture = &s->capture;
++    int i;
++
++    av_packet_unref(&s->buf_pkt);
++
++    /* Nothing was fed since the last flush (or since the start): the driver holds nothing to drop,
++     * and its queues need no restart (callers may flush several times in a row). */
++    if (!output->streamon) {
++        s->draining = 0;
++        output->done = capture->done = 0;
++        return;
++    }
++
++    /* After a drain (V4L2_DEC_CMD_STOP), the decoder resumes with V4L2_DEC_CMD_START; restarting
++     * the queues alone is not enough for some drivers (Qualcomm's msm_vidc), and msm_vidc accepts
++     * the command only while its queues still stream: send it first. */
++    if (s->draining) {
++        struct v4l2_decoder_cmd cmd = { .cmd = V4L2_DEC_CMD_START };
++
++        /* msm_vidc refuses it until the drain has delivered its LAST buffer */
++        if (!capture->done)
++            ff_v4l2_context_finish_drain(capture, 500);
++
++        if (ioctl(s->fd, VIDIOC_DECODER_CMD, &cmd) < 0)
++            av_log(avctx, AV_LOG_VERBOSE, "flush: V4L2_DEC_CMD_START after the drain (%s)\n",
++                   av_err2str(AVERROR(errno)));
++    }
++
++    /* Stopping a queue makes the driver drop what it holds and give its buffers back. */
++    if (ff_v4l2_context_set_status(output, VIDIOC_STREAMOFF))
++        av_log(avctx, AV_LOG_WARNING, "flush: VIDIOC_STREAMOFF on output\n");
++    if (capture->streamon && ff_v4l2_context_set_status(capture, VIDIOC_STREAMOFF))
++        av_log(avctx, AV_LOG_WARNING, "flush: VIDIOC_STREAMOFF on capture\n");
++
++    for (i = 0; output->buffers && i < output->num_buffers; i++)
++        if (output->buffers[i].status == V4L2BUF_IN_DRIVER)
++            output->buffers[i].status = V4L2BUF_AVAILABLE;
++    for (i = 0; capture->buffers && i < capture->num_buffers; i++)
++        if (capture->buffers[i].status == V4L2BUF_IN_DRIVER)
++            capture->buffers[i].status = V4L2BUF_AVAILABLE;
++
++    s->draining = 0;
++    output->done = capture->done = 0;
++
++    /* The capture queue starts again with its free buffers (frames still held by the user join it
++     * when released); the output queue starts with the next packet (v4l2_try_start). */
++    if (capture->buffers) {
++        for (i = 0; i < capture->num_buffers; i++)
++            if (capture->buffers[i].status == V4L2BUF_AVAILABLE &&
++                ff_v4l2_buffer_enqueue(&capture->buffers[i]) < 0)
++                av_log(avctx, AV_LOG_WARNING, "flush: capture buffer %d not queued\n", i);
++        if (ff_v4l2_context_set_status(capture, VIDIOC_STREAMON))
++            av_log(avctx, AV_LOG_WARNING, "flush: VIDIOC_STREAMON on capture\n");
++    }
++}
++
+ static av_cold int v4l2_decode_init(AVCodecContext *avctx)
+ {
+     V4L2Context *capture, *output;
+@@ -261,6 +322,7 @@ static const AVOption options[] = {
+         .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
+         .init           = v4l2_decode_init, \
+         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
++        .flush          = v4l2_decode_flush, \
+         .close          = v4l2_decode_close, \
+         .bsfs           = bsf_name, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \

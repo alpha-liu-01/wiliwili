@@ -1,0 +1,70 @@
+From 6f7068c8f68c4009d7324fe381b9ada0c64de24d Mon Sep 17 00:00:00 2001
+From: wiliwili-ut <noreply@localhost>
+Date: Sat, 5 Dec 2026 15:25:30 -0500
+Subject: [PATCH 1/2] vd_lavc: frame pools for wrapper decoders without a
+ hwaccel
+
+FFmpeg's V4L2 m2m decoders can take a pool of DRM_PRIME frames from the
+user for their capture buffers (AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX
+without a hwaccel). avcodec_get_hw_frames_parameters() only knows
+hwaccels, so the frames context's parameters are filled in from the
+stream for hardware wrapper decoders: the hw format, avctx->sw_pix_fmt
+and the coded size, with a pool that grows as the decoder asks (a
+hwdec's refine_hwframes() provides it).
+
+Such a decoder's methods are named after the device type ("drm"); the
+V4L2 m2m wrappers also keep their "v4l2m2m-copy" method, for their
+software output.
+---
+ video/decode/vd_lavc.c | 24 +++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index 2eb9933..f432d77 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -361,6 +361,9 @@ static void add_all_hwdec_methods(struct hwdec_info **infos, int *num_infos)
+         const char *wrapper = NULL;
+         if (codec->capabilities & (AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_HYBRID))
+             wrapper = codec->wrapper_name;
++        // The V4L2 m2m wrappers output software frames unless the user brings a frame pool (named
++        // after its device type, "drm"): keep their "v4l2m2m-copy" method too.
++        bool wrapper_copy = wrapper && strcmp(wrapper, "v4l2m2m") == 0;
+ 
+         // A decoder can provide multiple methods. In particular, hwaccels
+         // provide various methods (e.g. native h264 with vaapi & d3d11), but
+@@ -432,7 +435,7 @@ static void add_all_hwdec_methods(struct hwdec_info **infos, int *num_infos)
+             }
+         }
+ 
+-        if (!found_any && wrapper) {
++        if ((!found_any || wrapper_copy) && wrapper) {
+             // We _know_ there's something supported here, usually outputting
+             // sw surfaces. E.g. mediacodec (before hw_device_ctx support).
+ 
+@@ -990,8 +993,23 @@ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat
+     if (avcodec_get_hw_frames_parameters(avctx,
+                                 ctx->hwdec_dev, hw_fmt, &new_frames_ctx) < 0)
+     {
+-        MP_VERBOSE(ctx, "Hardware decoding of this stream is unsupported?\n");
+-        goto error;
++        // Wrapper decoders (no hwaccel) that take a frame pool from the user, such as the V4L2
++        // m2m ones: libavcodec has no parameters for them, they follow from the stream. The pool
++        // grows as the decoder asks (the hwdec's refine_hwframes provides it).
++        if (!(avctx->codec->capabilities & AV_CODEC_CAP_HARDWARE) ||
++            avctx->sw_pix_fmt == AV_PIX_FMT_NONE || !avctx->coded_width || !avctx->coded_height)
++        {
++            MP_VERBOSE(ctx, "Hardware decoding of this stream is unsupported?\n");
++            goto error;
++        }
++        new_frames_ctx = av_hwframe_ctx_alloc(ctx->hwdec_dev);
++        if (!new_frames_ctx)
++            goto error;
++        AVHWFramesContext *fctx = (void *)new_frames_ctx->data;
++        fctx->format = hw_fmt;
++        fctx->sw_format = avctx->sw_pix_fmt;
++        fctx->width = avctx->coded_width;
++        fctx->height = avctx->coded_height;
+     }
+ 
+     AVHWFramesContext *new_fctx = (void *)new_frames_ctx->data;
