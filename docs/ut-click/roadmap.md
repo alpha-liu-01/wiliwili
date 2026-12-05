@@ -18,7 +18,7 @@ only the permissions its manifest asks for.
 | # | Phase | Done when |
 | --- | --- | --- |
 | 0 | Build from this fork | the stage 7.2 binary builds from this repository, not UTDeck's |
-| 1 | Draw with libhybris | the UI draws on the Ace 5 with the phone's own driver, started from Lomiri |
+| 1 | Draw with libhybris | the UI draws on the Ace 5 with the phone's own driver, started from Lomiri (done) |
 | 2 | Video on libhybris | software-decoded video plays smoothly; frame pacing measured |
 | 3 | Hardware decoding | H.264/H.265 decode on the phone's `msm_vidc` decoder through mpv; measured |
 | 4 | Phone fit | orientation, on-screen keyboard, suspend, screen blanking, config paths |
@@ -53,35 +53,45 @@ Status (2026-12-05): done apart from the clickable question.
   whether its 24.04 arm64 image can provide libmpv; if not, keep our Docker image and only package
   with clickable.
 
-## Phase 1: draw with libhybris (the hard part)
+## Phase 1: draw with libhybris
 
-Today: the GLFW build crashes (SIGSEGV) at start, right after libhybris says `gralloc.default.so` cannot
-load. The SDL2 build has not been run on the phone yet.
+**Done (2026-12-05).** The SDL2 build draws with the phone's own driver. Started from the Lomiri app
+grid, touch, the controller, video and sound work, at 120 fps with the frame cap at 120 (checked by the
+maintainer). No backtraces or debugging of the hybris stack were needed: the window backend was the
+problem, and SDL2 avoids it.
 
-1. **Run the SDL2 build** (`push.sh release sdl2`, then `run.sh`). If it draws, the GLFW crash is only
-   worth a note. If it also crashes, carry on below with both builds: where they crash in the same place,
-   the cause is not the window backend.
-2. **Get a backtrace.** Debug build, `gdb` (or `catchsegv`) on the phone. Find which layer crashes:
-   the backend's start, `eglInitialize`, context creation, the first `eglSwapBuffers`, nanovg, or mpv's
-   render context (`mpv_render_context_create`).
-3. **Check the environment.** The gralloc message may be noise that every app prints: compare with a
-   Lomiri app's log. Tests so far ran from `systemd-run` over adb, and an app started by Lomiri may get
-   a different environment (EGL platform, `LD_PRELOAD`, hybris variables). Start it through a `.desktop`
-   file in `~/.local/share/applications` as well, and diff the two environments.
-4. **Likely suspects**, roughly from most to least likely:
-   - **The wrong `libwayland-egl.so.1`** (Ubuntu's instead of libhybris's), or a bundled library
-     clashing with the hybris stack. Check `lib/BUNDLED` and `LD_DEBUG=libs`.
-   - **libglvnd picking the wrong EGL vendor**, or the backend loading `libEGL.so.1` /
-     `libGLESv2.so.2` directly and missing the hybris dispatch.
-   - **The GL calls mpv and libplacebo make** when they start on Adreno's GLES (extensions they look
-     for, `get_proc_address` results).
-   - (GLFW only) **borealis' modified GLFW and libdecor** on Mir's Wayland, and the X11 display GLFW
-     hands mpv (`MPV_RENDER_PARAM_X11_DISPLAY`) when it runs on Wayland.
-5. **Reduce the problem step by step.** A bare SDL2 + GLES3 window (SDL's own test programs), then
-   borealis without mpv, then the full app. Each step that works narrows down where the crash is.
+- wiliwili logs `GL Vendor: Qualcomm`, `Adreno (TM) 750`, `OpenGL ES 3.2 V@0762.41`. Its memory map
+  shows the whole stack: libglvnd → `libEGL_libhybris` → libhybris' `eglplatform_wayland` → the vendor's
+  `libEGL_adreno`/`libGLESv2_adreno`, with the phone's SDL2 2.30 and the bundled `libmpv`.
+- Lomiri starts it unconfined, with the session's environment (`LD_PRELOAD=libtls-padding.so`,
+  `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`, `SDL_VIDEODRIVER=wayland,x11`,
+  `PULSE_PROP=media.role=multimedia`): the same as `systemd-run --user` over adb.
+- The window is portrait and fills the screen below Lomiri's status bar (1264×2652). Landscape is phase 4.
+- The gralloc message (`dlopen failed: ... gralloc.default.so`) is printed by every build: noise.
+- **No sound at first, fixed in wiliwili** (`video_view.cpp`, `genExtraUrlParam`). wiliwili hands mpv
+  the DASH audio as `audio-file=<main>,audio-file=<backup>` in `loadfile`'s per-file options. mpv 0.37
+  (client API 2.2, Ubuntu 24.04's) keeps only the last value of a repeated key, so it loaded only the
+  backup, which Bilibili's Akamai mirror refused (HTTP 403); the video played without audio (`audio=eof`
+  in mpv's log). Now the main URL goes as `audio-files-append` (the option `audio-file` stands for), the
+  backups as `audio-file`: checked on the phone with test tones, both load and the main one is chosen.
+  Not specific to Ubuntu Touch: any build on an mpv this old loses the main audio URL. An upstream PR.
+- To phase 4: some titles show boxes (□) for characters the built-in font lacks.
+- Testing notes:
+  - `push.sh` installs a launcher, so each test build appears in the app grid as
+    "wiliwili (<backend> <type>)". Its log, with mpv's verbose log (`-d -t`), goes to the journal:
+    `journalctl --user -t wiliwili-ut-<backend>-<type>`.
+  - Use the phone's own screenshots: `mirscreencast` frames show the app shifted and cropped while
+    the screen itself is right.
+  - The phone drops off USB (adb) after large pushes, or when it locks. After a rebuild, push only
+    `bin/wiliwili` if nothing else changed.
 
-Done when: the UI draws on the Ace 5 with libhybris, started from the Lomiri app grid, with touch and
-the controller working.
+GLFW, for the record: the 2026-12-01 crash did not come back. Started the same way (`systemd-run
+--user`, the same session environment) on 2026-12-05, the GLFW build creates the same Adreno GLES 3.2
+context, builds the home page and was still running after 8 seconds; its look was not checked. The
+earlier crash was probably down to how it was started then; not pursued, since SDL2 is the backend now.
+Its log adds reasons for SDL2: GLFW counts the touch panel as a joystick (GUID
+`...746f75636870616e656c...`, "touchpanel"), and on Mir's Wayland it cannot set the window icon or
+position or make a window floating.
 
 ## Phase 2: video on libhybris
 
@@ -89,7 +99,9 @@ the controller working.
 - Measure the 75 fps question again: zink is gone, so it may disappear. Look at swap interval, missed
   refreshes and stutter in 30/60 fps video, on the 60/90/120 Hz panel.
 - Danmaku (the scrolling comments) on top of video; live streams.
-- Sound through PulseAudio (`ao=pulse`), with the volume keys and headphones.
+- Sound through PulseAudio: works (phase 1). mpv tries PipeWire first (its client library is on the
+  phone, its server is not running) and falls back to PulseAudio. Still to check: the volume keys,
+  headphones, and whether Lomiri's media controls see it.
 
 ## Phase 3: hardware decoding
 
@@ -98,6 +110,8 @@ the controller working.
   unlikely to work and is not a goal at first.
 - **No AV1 hardware decoder on the phone**: prefer H.264/H.265 when hardware decoding is on
   (`VIDEO_CODEC` setting). Consider a sensible default for this platform.
+- Today, with hardware decoding on (`auto-safe`), mpv probes VA-API and VDPAU, which this phone does not
+  have (`Failed to open VDPAU backend libvdpau_nvidia.so`), and falls back to software decoding.
 - Add `v4l2m2m-copy` to wiliwili's hardware decoding choices (`PLAYER_HWDEC`), or a platform default.
 - Measure with the test table in [wiliwili-click.md](wiliwili-click.md): dropped frames, CPU, watts,
   30 minutes of battery and temperature, software against hardware.
@@ -140,6 +154,8 @@ the controller working.
 - **Early**: open an issue or discussion with xfangfang. Explain the plan, ask whether an Ubuntu Touch
   build is welcome upstream, and ask about using the name and icon in the OpenStore.
 - Send small PRs that each stand on their own:
+  0. **Ready**: the audio fix from phase 1 (`genExtraUrlParam`: the main DASH audio URL is lost on mpv
+     0.37 and older). Independent of Ubuntu Touch; a topic branch off `upstream/yoga`.
   1. borealis fixes found in phases 1 and 4 (to `xfangfang/borealis`);
   2. platform bits in wiliwili (config paths, the hwdec choice, any `#ifdef` for Ubuntu Touch),
      designed to be harmless on other platforms;

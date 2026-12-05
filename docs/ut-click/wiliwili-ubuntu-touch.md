@@ -60,11 +60,12 @@ scripts/ubuntu-touch/phone-libs.sh           # only to refresh the committed pho
   Wayland, EGL, SDL2 and libass. Nothing that talks to the GPU is bundled. The SDL2 and GLFW builds
   bundle the same 39.
 
-## Running (checked on the OnePlus Ace 5, 2026-12-01)
+## Running (checked on the OnePlus Ace 5, 2026-12-01 and 2026-12-05)
 
 | GPU route | Environment | Result |
 | --- | --- | --- |
-| libhybris (the phone's default EGL driver) | none, and with Ubuntu Touch's `LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libtls-padding.so` (every app gets it: room for the Android libraries' thread-local storage) | crashes at start (SIGSEGV), after libhybris's note that the old Android allocator (`gralloc.default.so`, hidden by the port behind `/dev/null`) cannot load. Open |
+| libhybris (the phone's default EGL driver) | none, and with Ubuntu Touch's `LD_PRELOAD=/usr/lib/aarch64-linux-gnu/libtls-padding.so` (every app gets it: room for the Android libraries' thread-local storage) | crashes at start (SIGSEGV), after libhybris's note that the old Android allocator (`gralloc.default.so`, hidden by the port behind `/dev/null`) cannot load. Not reproduced on 2026-12-05: the same GLFW build then started and drew (see below) |
+| libhybris, **SDL2 build** (2026-12-05, the click's route) | the session's own, started from the Lomiri app grid | **runs**: Adreno 750, OpenGL ES 3.2; touch, controller, video and sound work; 120 fps with the frame cap at 120 |
 | UTDeck's Mesa: zink on Turnip | `LD_LIBRARY_PATH=<runtime>/lib/gpu/gl:<runtime>/lib/gpu/loader`, `VK_DRIVER_FILES=<runtime>/lib/gpu/vulkan/icd.json`, `__EGL_VENDOR_LIBRARY_FILENAMES=<runtime>/lib/gpu/gl/egl_vendor.json`, `MESA_LOADER_DRIVER_OVERRIDE=zink` (as `wine-env.sh`) | **runs**: 180 MB, 26 threads; touch and the controller work; a video plays with sound (the maintainer); about 75 fps with the default display wait, about 180 fps without it (`MESA_VK_WSI_PRESENT_MODE=mailbox`, `vblank_mode=0`, as `game-run.sh` gives games), against about 230 for the Windows ARM64 build on the same page |
 
 Started for the tests from adb in the user's systemd (`systemd-run --user`, `WAYLAND_DISPLAY=wayland-0`),
@@ -103,3 +104,7 @@ Lomiri). Power not compared yet: Steam was downloading BeamNG.drive on the small
   Docker image of its own. The GLFW build reproduced UTDeck's (same binary size, same 39 libraries).
   The click takes the libhybris route, with SDL2 as the window backend (the phone's own SDL2); the SDL2
   build links and bundles the same 39 libraries, not yet run on the phone.
+- 2026-12-05: the SDL2 build draws with libhybris (the phone's Adreno driver), started from the Lomiri
+  app grid: touch, controller, video and sound work, 120 fps with the frame cap at 120 (the maintainer).
+  Sound needed a wiliwili fix: on mpv 0.37 the main DASH audio URL was dropped for the backup, which got
+  HTTP 403 (details in roadmap.md, phase 1).

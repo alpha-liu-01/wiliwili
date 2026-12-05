@@ -821,7 +821,11 @@ std::string VideoView::genExtraUrlParam(int start, int end, const std::vector<st
     if (end > 0) {
         extra += fmt::format(",end={}", end);
     }
-    for (auto& audio : audios) extra += fmt::format(",audio-file=\"{}\"", audio);
+    // mpv 0.37 and older keep only the last value of a key repeated in loadfile's options, which would
+    // drop the main audio URL and keep only the last backup. The main URL gets a key of its own
+    // ("audio-file" is an alias of "audio-files-append"), so it is always loaded, and loaded first.
+    for (size_t i = 0; i < audios.size(); i++)
+        extra += fmt::format(",{}=\"{}\"", i == 0 ? "audio-files-append" : "audio-file", audios[i]);
     return extra;
 }
 
