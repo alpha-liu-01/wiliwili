@@ -75,8 +75,8 @@ Bundled libraries (lib/):
   with the patches in scripts/ubuntu-touch/patches/mpv/.
 - libplacebo $(sed -n 's/^LIBPLACEBO_TAG=//p' "$HERE/build_media.sh") (LGPL-2.1+): https://code.videolan.org/videolan/libplacebo.
 
-Built into the program (bin/wiliwili): borealis (Apache-2.0, with the patches in
-scripts/ubuntu-touch/patches/borealis/) and the libraries it carries (fmt, nanovg, tinyxml2, tweeny,
+Built into the program (bin/wiliwili): borealis (Apache-2.0; this build's changes on the ubuntu-touch
+branch of https://github.com/alpha-liu-01/borealis) and the libraries it carries (fmt, nanovg, tinyxml2, tweeny,
 yoga, ...), cpr, lunasvg, mongoose, OpenCC, pystring, libpdr, QR-Code-generator: their licences are in
 the folders next to this file, their sources in wiliwili's repository (library/).
 

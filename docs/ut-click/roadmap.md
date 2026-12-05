@@ -246,11 +246,11 @@ back to software.
   will. wiliwili stays landscape with the phone upright.
 - **Missing characters: done (2026-12-05).** borealis' desktop font loader had system fallback fonts
   for Windows, macOS and Android, none for Linux; titles' styled letters, Hangul and rarer Han showed
-  as boxes. borealis patch 0002 adds the usual distribution paths: Noto CJK, Droid Sans Fallback,
+  as boxes. borealis commit "desktop font loader: CJK and symbol fallback fonts" adds the usual distribution paths: Noto CJK, Droid Sans Fallback,
   WenQuanYi for CJK, Symbola and DejaVu Sans for symbols (the phone has Droid Sans Fallback,
   WenQuanYi and Symbola).
 - **On-screen keyboard: done (2026-12-05).** Mir offers no text-input protocol, so SDL cannot reach
-  Lomiri's keyboard. borealis patch 0003 (`sdl_maliit.cpp`) talks to maliit, Lomiri's keyboard
+  Lomiri's keyboard. borealis commit "SDL backend: maliit's on-screen keyboard ..." (`sdl_maliit.cpp`) talks to maliit, Lomiri's keyboard
   service, over its own D-Bus protocol, as Qt apps do: the server's address from the session bus
   (`org.maliit.server`, `org.maliit.Server.Address.address`), a peer-to-peer connection, an input
   context object for the keyboard's calls (`commitString`, `updatePreedit`, `keyEvent`, ...), and
@@ -267,7 +267,7 @@ back to software.
   `SimulateUserActivity` ...), so the request was lost and the phone slept after its timeout during
   playback (the maintainer, 2026-12-05). Ubuntu Touch's own way is repowerd's
   `com.canonical.Unity.Screen.keepDisplayOn` / `removeDisplayOnRequest` (system bus; the request ends
-  with the connection). borealis patch 0003 also calls those (`disableScreenDimming`). To check on the
+  with the connection). the same borealis commit also calls those (`disableScreenDimming`). To check on the
   phone; for a confined click, the AppArmor policy must allow it.
 - **Paths**: config and cache under the click's own folders (`~/.config/<app id>/`,
   `~/.cache/<app id>/`), resources found from the click's install folder, not the current directory
@@ -312,6 +312,12 @@ Status (2026-12-05): the click builds and installs; to test by the maintainer.
   and screenshots (phase 7).
 
 ## Phase 6: upstream (alongside everything else)
+
+borealis (2026-12-05): wiliwili's submodule points at the maintainer's fork,
+https://github.com/alpha-liu-01/borealis, branch `ubuntu-touch` (`.gitmodules`), on top of
+upstream's `5f08b286`: three commits (fullscreen once configured; Linux fallback fonts; maliit
+keyboard and Ubuntu Touch's keep-the-screen-on). They become the PRs to `xfangfang/borealis`; once
+merged, the submodule goes back to upstream.
 
 - **Early**: open an issue or discussion with xfangfang. Explain the plan, ask whether an Ubuntu Touch
   build is welcome upstream, and ask about using the name and icon in the OpenStore.

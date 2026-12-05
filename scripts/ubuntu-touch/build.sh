@@ -40,15 +40,6 @@ IMAGE=wiliwili-ut-cross
 if git -C "$SRC" submodule status --recursive | grep -q '^-'; then
     echo "submodules missing: git submodule update --init --recursive" >&2; exit 1
 fi
-# borealis changes not upstream yet (patches/borealis/): applied to the submodule's working tree if not
-# there already.
-for p in "$HERE"/patches/borealis/*.patch; do
-    [ -e "$p" ] || continue
-    if ! git -C "$SRC/library/borealis" apply --reverse --check "$p" 2> /dev/null; then
-        git -C "$SRC/library/borealis" apply "$p" || { echo "cannot apply $(basename "$p")" >&2; exit 1; }
-        echo "applied to borealis: $(basename "$p")"
-    fi
-done
 "$HERE/build_media.sh"
 docker build -q -t "$IMAGE" "$HERE" > /dev/null
 mkdir -p "$OBJ"

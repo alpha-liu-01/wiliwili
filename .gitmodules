@@ -1,6 +1,7 @@
 [submodule "library/borealis"]
 	path = library/borealis
-	url = https://github.com/xfangfang/borealis.git
+	url = https://github.com/alpha-liu-01/borealis.git
+	branch = ubuntu-touch
 [submodule "library/QR-Code-generator"]
 	path = library/QR-Code-generator
 	url = https://github.com/nayuki/QR-Code-generator.git
